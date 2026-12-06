@@ -96,6 +96,13 @@ fn main() -> anyhow::Result<()> {
             ),
         )
         .add_systems(EguiPrimaryContextPass, (menu_bar, info_panel, palette_panel).chain())
+        // Text fields take plain keys, not an input method (see no_ime).
+        .add_systems(
+            PostUpdate,
+            no_ime
+                .after(bevy_egui::output::process_output_system)
+                .before(bevy_egui::input::process_ime_system),
+        )
         .run();
     Ok(())
 }
@@ -1903,6 +1910,22 @@ fn on_close_requested(
         return;
     }
     ask_or_discard(Discard::Quit, editor.as_deref(), &mut prompt, &mut paths, &mut reload, &mut exit);
+}
+
+/// Keeps the window's input method (IME) off, so Backspace and the arrow keys
+/// work in text fields.
+///
+/// egui asks for the IME whenever a text field has focus. On Wayland (KDE at
+/// least) the input method then takes over typing, and bevy_egui 0.37 tells
+/// egui it started but never that it ended (its "disabled" check is
+/// inverted). egui's text fields drop Backspace and the arrows while an IME
+/// is active, so they stopped working once you typed. ParkEd's fields only
+/// need plain typing, so the request is cleared before bevy_egui acts on it,
+/// and the window never turns the IME on.
+fn no_ime(mut outputs: Query<&mut bevy_egui::EguiOutput>) {
+    for mut output in &mut outputs {
+        output.platform_output.ime = None;
+    }
 }
 
 fn save_editor(editor: &mut Editor, path: &std::path::Path) -> anyhow::Result<()> {
