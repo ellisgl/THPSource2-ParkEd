@@ -289,18 +289,37 @@ fn setup_scene(
         ..default()
     });
 
-    // Camera framed on the park centre.
-    let (w, d) = state.park_size.unwrap_or((16, 16));
-    let span = ((w.max(d) as f32) * CELL_SIZE as f32 * SCENE_SCALE).max(1.0);
-    let focus = Vec3::new(0.0, 0.0, 0.0);
+    // Camera framed on the actual placement bounds.
+    let (focus, span) = placement_bounds(&state.placements).unwrap_or_else(|| {
+        let (w, d) = state.park_size.unwrap_or((16, 16));
+        let span = (w.max(d) as f32) * CELL_SIZE as f32 * SCENE_SCALE;
+        (Vec3::ZERO, span.max(1.0))
+    });
     let orbit = OrbitCamera {
         focus,
-        distance: span * 1.5,
+        distance: span * 1.3,
         yaw: 0.5,
         pitch: 0.7,
     };
     let transform = orbit_transform(&orbit);
     commands.spawn((Camera3d::default(), transform, orbit));
+}
+
+/// `(centre, longest-axis extent)` of every Placement in world units.
+/// Returns `None` if there are no placements.
+fn placement_bounds(placements: &[Placement]) -> Option<(Vec3, f32)> {
+    let mut iter = placements.iter();
+    let first = to_world(iter.next()?.position);
+    let (mut min, mut max) = (first, first);
+    for p in iter {
+        let v = to_world(p.position);
+        min = min.min(v);
+        max = max.max(v);
+    }
+    let centre = (min + max) * 0.5;
+    let size = max - min;
+    let span = size.x.max(size.y).max(size.z).max(1.0);
+    Some((centre, span))
 }
 
 fn orbit_transform(c: &OrbitCamera) -> Transform {
