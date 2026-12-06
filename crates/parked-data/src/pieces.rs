@@ -36,6 +36,13 @@ pub struct PieceTables {
 }
 
 impl PieceTables {
+    /// Builds a table directly from a list of records and a list of theme-0
+    /// IDs. Useful for tests and for callers that get the tables from a source
+    /// other than a PE image.
+    pub fn new(records: Vec<PieceRecord>, listed: Vec<u8>) -> Self {
+        Self { records, listed }
+    }
+
     pub fn records(&self) -> &[PieceRecord] {
         &self.records
     }

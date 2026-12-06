@@ -4065,6 +4065,7 @@ dependencies = [
 name = "parked-core"
 version = "0.1.0"
 dependencies = [
+ "parked-data",
  "parked-prk",
  "thiserror 2.0.21",
 ]

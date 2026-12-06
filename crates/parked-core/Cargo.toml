@@ -9,4 +9,5 @@ description = "Editor model: scene, placement rules, budget, gaps, undo/redo"
 
 [dependencies]
 parked-prk = { workspace = true }
+parked-data = { workspace = true }
 thiserror = { workspace = true }
