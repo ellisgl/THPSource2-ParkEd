@@ -9,4 +9,3 @@ description = "Reader, writer and layout math for THPS2 .prk custom park files"
 
 [dependencies]
 thiserror = { workspace = true }
-byteorder = { workspace = true }
