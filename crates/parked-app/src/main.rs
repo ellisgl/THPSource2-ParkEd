@@ -25,7 +25,7 @@ use parked_core::{
     build_park, cell_at, position_of, gaps_by_piece, layout, BuildReport, ParkPiece, PieceShape, Placement,
     FILL_2X1_IDS, FILL_2X2_IDS, FILL_IDS, GAP_PIECE_ID, KIND_NO_GAP, KIND_SOLID,
 };
-use parked_data::psx::{PsxLibrary, PsxModel};
+use parked_data::psx::{PsxFace, PsxLibrary, PsxModel};
 use parked_data::{GapTables, PieceTables, TextureLibrary};
 use parked_prk::{Park, CELL_SIZE, LAYER_HEIGHT, NUM_LAYERS};
 
@@ -900,7 +900,10 @@ fn spawn_park_scene(
                 .get(&(p.piece_id as u8, p.x as i32, p.z as i32, p.layer as i32))
                 .copied()
         };
-        let material = if let Some(m) = &textured_mat {
+        let mesh = render.by_id.get(&p.piece_id).cloned();
+        // The atlas only fits a piece's own mesh: the stand-in cube of a piece
+        // without one gets a plain colour, not the whole atlas squeezed on.
+        let material = if let (Some(m), Some(_)) = (&textured_mat, &mesh) {
             m.clone()
         } else if p.is_floor {
             floor_mat.clone()
@@ -917,8 +920,7 @@ fn spawn_park_scene(
                 })
                 .clone()
         };
-        let mesh_handle =
-            render.by_id.get(&p.piece_id).cloned().unwrap_or_else(|| render.cube.clone());
+        let mesh_handle = mesh.unwrap_or_else(|| render.cube.clone());
 
         let pos = to_world(p.position);
         let entity = commands
@@ -1067,7 +1069,7 @@ fn build_render_assets(
         // How far the faces reach into each texture.
         let mut extents = vec![(0u32, 0u32); textures.textures().len()];
         for model in &editor.library.models {
-            for face in &model.faces {
+            for face in shown_faces(model) {
                 let Some((tex_index, uv)) = face.texture else { continue };
                 let Some(&name) = editor.library.texture_names.get(tex_index as usize) else {
                     continue;
@@ -1088,7 +1090,7 @@ fn build_render_assets(
         if piece_id > u16::MAX as usize {
             break;
         }
-        if model.faces.is_empty() {
+        if shown_faces(model).is_empty() {
             continue;
         }
         let mesh = build_piece_mesh(model, &editor.library, editor.textures.as_ref(), atlas.as_ref());
@@ -1106,6 +1108,13 @@ fn build_render_assets(
         })
     });
     PieceMeshes { by_id, cube, textured }
+}
+
+/// The faces ParkEd draws for a model: its visible ones, or, for a piece
+/// made only of faces hidden in play (the start points), those, as the
+/// game's park editor shows them.
+fn shown_faces(model: &PsxModel) -> &[PsxFace] {
+    if model.faces.is_empty() { &model.hidden_faces } else { &model.faces }
 }
 
 /// One model as a mesh with atlas UVs and the game's per-corner shading.
@@ -1134,7 +1143,7 @@ fn build_piece_mesh(
     let mut positions = Vec::new();
     let mut uvs = Vec::new();
     let mut colours = Vec::new();
-    for face in &model.faces {
+    for face in shown_faces(model) {
         // Which atlas rectangle, if any, this face samples.
         let rect = face.texture.and_then(|(tex_index, _)| {
             let name = *library.texture_names.get(tex_index as usize)?;
