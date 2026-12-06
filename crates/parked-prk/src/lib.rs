@@ -310,6 +310,48 @@ pub fn item_freed(item: &ItemRecord) -> ItemRecord {
     out
 }
 
+/// One end of a gap, decoded from its record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GapEnd {
+    /// Cell and layer of the piece the end sits on.
+    pub x: u8,
+    pub layer: u8,
+    pub z: u8,
+    /// Which side of the piece the end faces, 0..3 (see the game's
+    /// `gap_compute_edges`).
+    pub turn: u8,
+    /// How many cells the end reaches past the piece on each side, 0..3.
+    pub before: u8,
+    pub after: u8,
+}
+
+/// The ends of a gap record. On disk the word at +6 holds four nibbles
+/// (`before` of end 0, of end 1, then `after` of end 0, of end 1) and the
+/// word at +8 the two ends' turns in its low four bits.
+pub fn item_gap_end(item: &ItemRecord, end: usize) -> GapEnd {
+    let (x, layer, z) = item_end(item, end);
+    let reach = u16::from_le_bytes([item[6], item[7]]);
+    let turns = u16::from_le_bytes([item[8], item[9]]);
+    GapEnd {
+        x,
+        layer,
+        z,
+        turn: ((turns >> (2 * end)) & 3) as u8,
+        before: ((reach >> (4 * end)) & 0xf) as u8,
+        after: ((reach >> (4 * (2 + end))) & 0xf) as u8,
+    }
+}
+
+/// The gap's type number (the marker): one of the game's four gap types.
+pub fn item_gap_type(item: &ItemRecord) -> u8 {
+    item_marker(item) as u8
+}
+
+/// Index into the game's 16 point values.
+pub fn item_points_index(item: &ItemRecord) -> u8 {
+    item[10]
+}
+
 pub fn item_name(item: &ItemRecord) -> String {
     let tail = &item[11..];
     let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
@@ -319,6 +361,24 @@ pub fn item_name(item: &ItemRecord) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_a_gap_record() {
+        // A record from a park saved by the game: an Air gap (0x17) worth
+        // point value 13, end 0 at (11, 4, 6) turned 1, end 1 at (5, 0, 3).
+        let mut item = [0u8; ITEM_BYTES];
+        item[..6].copy_from_slice(&[11, 5, 4, 0, 6, 3]);
+        item[6..8].copy_from_slice(&0x3003u16.to_le_bytes());
+        item[8..10].copy_from_slice(&0x171u16.to_le_bytes());
+        item[10] = 13;
+        assert!(item_is_used(&item));
+        assert_eq!(item_gap_type(&item), 0x17);
+        assert_eq!(item_points_index(&item), 13);
+        let e0 = item_gap_end(&item, 0);
+        assert_eq!((e0.x, e0.layer, e0.z, e0.turn, e0.before, e0.after), (11, 4, 6, 1, 3, 0));
+        let e1 = item_gap_end(&item, 1);
+        assert_eq!((e1.x, e1.layer, e1.z, e1.turn, e1.before, e1.after), (5, 0, 3, 0, 0, 3));
+    }
 
     #[test]
     fn empty_park_round_trips() {

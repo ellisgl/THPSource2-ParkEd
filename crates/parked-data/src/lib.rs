@@ -6,11 +6,13 @@
 
 use thiserror::Error;
 
+pub mod gaps;
 pub mod pe;
 pub mod pieces;
 pub mod psx;
 pub mod texlib;
 
+pub use gaps::GapTables;
 pub use pe::PeImage;
 pub use pieces::{PieceRecord, PieceTables, EXE_LISTED_PIECES, EXE_PIECE_RECORDS, EXE_RECORD_BYTES};
 pub use psx::{read_psx_model_bboxes, Bbox};

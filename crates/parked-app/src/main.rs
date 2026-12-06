@@ -24,7 +24,7 @@ use parked_core::{
     FILL_2X1_IDS, FILL_2X2_IDS, FILL_IDS, KIND_SOLID,
 };
 use parked_data::psx::{PsxLibrary, PsxModel};
-use parked_data::{PieceTables, TextureLibrary};
+use parked_data::{GapTables, PieceTables, TextureLibrary};
 use parked_prk::{Park, CELL_SIZE, LAYER_HEIGHT, NUM_LAYERS};
 
 /// One game-unit maps to `SCENE_SCALE` world units.
@@ -66,6 +66,9 @@ fn main() -> anyhow::Result<()> {
         .init_resource::<PreviewState>()
         .init_resource::<ViewMode>()
         .init_resource::<NewParkDialog>()
+        .init_resource::<GapView>()
+        .init_gizmo_group::<GapGizmos>()
+        .init_gizmo_group::<SelectedGapGizmos>()
         .add_plugins(DefaultPlugins)
         .add_plugins(MeshPickingPlugin)
         .add_plugins(EguiPlugin::default())
@@ -80,6 +83,7 @@ fn main() -> anyhow::Result<()> {
                 save_paths_on_change,
                 update_placement_preview,
                 dev_screenshot,
+                draw_gaps,
             ),
         )
         .add_systems(EguiPrimaryContextPass, (menu_bar, info_panel, palette_panel).chain())
@@ -172,6 +176,8 @@ struct Editor {
     textures: Option<TextureLibrary>,
     /// Why there are no textures, for the info panel.
     texture_note: Option<String>,
+    /// The game's gap types and point values; `None` if the exe lacks them.
+    gap_tables: Option<GapTables>,
     pieces: Vec<ParkPiece>,
     dirty: bool,
     /// Where the park is saved; `None` for a new park not saved yet.
@@ -261,6 +267,25 @@ struct NewParkDialog {
     theme: u32,
     version: u32,
 }
+
+/// Which gap the Gaps list has picked, and whether gaps are drawn.
+#[derive(Resource)]
+struct GapView {
+    selected: Option<usize>,
+    show: bool,
+}
+
+impl Default for GapView {
+    fn default() -> Self {
+        Self { selected: None, show: true }
+    }
+}
+
+#[derive(Default, Reflect, GizmoConfigGroup)]
+struct GapGizmos;
+
+#[derive(Default, Reflect, GizmoConfigGroup)]
+struct SelectedGapGizmos;
 
 /// How the park is drawn.
 #[derive(Resource)]
@@ -363,6 +388,12 @@ fn setup_persistent(
     gizmos.line.width = 4.0;
     // Draw the footprint outline over the pieces so a sunken piece still shows.
     gizmos.depth_bias = -1.0;
+    let (gap, _) = gizmo_store.config_mut::<GapGizmos>();
+    gap.line.width = 2.5;
+    gap.depth_bias = -1.0;
+    let (gap, _) = gizmo_store.config_mut::<SelectedGapGizmos>();
+    gap.line.width = 6.0;
+    gap.depth_bias = -1.0;
 
     let orbit = OrbitCamera { focus: Vec3::ZERO, distance: 50.0, yaw: 0.5, pitch: 0.7 };
     let transform = orbit_transform(&orbit);
@@ -441,6 +472,7 @@ fn new_editor(theme: u32, version: u32, paths: &Paths) -> anyhow::Result<Editor>
 fn editor_for_park(park: Park, source: Option<PathBuf>, paths: &Paths) -> anyhow::Result<Editor> {
     let exe_path = paths.exe.as_ref().context("no THawk2.exe chosen (File \u{2192} Set THawk2.exe)")?;
     let tables = PieceTables::from_exe(exe_path).context("loading piece tables")?;
+    let gap_tables = GapTables::from_exe(exe_path).ok();
 
     let data_dir = paths
         .effective_data_dir()
@@ -474,6 +506,7 @@ fn editor_for_park(park: Park, source: Option<PathBuf>, paths: &Paths) -> anyhow
         library,
         textures,
         texture_note,
+        gap_tables,
         pieces,
         dirty: false,
         source,
@@ -1403,6 +1436,7 @@ fn view_to_cell_step(screen: Vec2, yaw: f32) -> (i32, i32) {
 
 // --- UI ----------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn menu_bar(
     mut contexts: EguiContexts,
     mut paths: ResMut<Paths>,
@@ -1411,6 +1445,7 @@ fn menu_bar(
     mut status: ResMut<StatusMessage>,
     mut view: ResMut<ViewMode>,
     mut new_park: ResMut<NewParkDialog>,
+    mut gap_view: ResMut<GapView>,
 ) {
     let Ok(ctx) = contexts.ctx_mut() else { return };
     new_park_window(ctx, &mut new_park, editor.as_deref(), &paths, &mut reload);
@@ -1494,6 +1529,7 @@ fn menu_bar(
                 if ui.checkbox(&mut view.textured, "Textures").changed() {
                     *reload = ReloadRequest::FromEditor;
                 }
+                ui.checkbox(&mut gap_view.show, "Gaps");
             });
             ui.menu_button("Edit", |ui| {
                 let (can_undo, can_redo) = editor
@@ -1560,6 +1596,7 @@ fn info_panel(
     status: Res<StatusMessage>,
     editor: Option<Res<Editor>>,
     selection: Res<Selection>,
+    mut gap_view: ResMut<GapView>,
     q: Query<&PieceInfo>,
 ) {
     let Ok(ctx) = contexts.ctx_mut() else { return };
@@ -1639,6 +1676,10 @@ fn info_panel(
                         .unwrap_or_else(|| "\u{2014}".into())
                 ));
             });
+            if let Some(editor) = editor.as_deref() {
+                ui.separator();
+                gaps_list(ui, editor, &mut gap_view);
+            }
             ui.separator();
             ui.label(
                 "Left-click: select\nRight-drag: orbit\nScroll: zoom\n\
@@ -1732,6 +1773,186 @@ fn save_paths_on_change(paths: Res<Paths>, mut status: ResMut<StatusMessage>) {
     }
     if let Err(e) = paths.save() {
         status.0 = format!("could not save paths: {e}");
+    }
+}
+
+// --- Gaps ----------------------------------------------------------------------
+
+/// The used gaps of the park as last built, with their record index.
+fn used_gaps(editor: &Editor) -> Vec<(usize, parked_prk::ItemRecord)> {
+    let park = editor.last_report.as_ref().map(|r| &r.park).unwrap_or(&editor.base);
+    park.items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| parked_prk::item_is_used(item))
+        .map(|(i, item)| (i, *item))
+        .collect()
+}
+
+/// Colour of a gap type, by its place in the game's list (Air, Rail, Manual,
+/// Wallride).
+fn gap_colour(editor: &Editor, number: u8) -> Color {
+    let place = editor
+        .gap_tables
+        .as_ref()
+        .and_then(|t| t.types.iter().position(|ty| ty.0 == number));
+    match place {
+        Some(0) => Color::srgb(0.3, 0.8, 1.0),
+        Some(1) => Color::srgb(1.0, 0.6, 0.1),
+        Some(2) => Color::srgb(0.3, 1.0, 0.4),
+        Some(3) => Color::srgb(1.0, 0.3, 0.9),
+        _ => Color::WHITE,
+    }
+}
+
+fn gap_type_name(editor: &Editor, number: u8) -> String {
+    editor
+        .gap_tables
+        .as_ref()
+        .and_then(|t| t.type_name(number))
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("type {number}"))
+}
+
+fn gap_points(editor: &Editor, index: u8) -> String {
+    editor
+        .gap_tables
+        .as_ref()
+        .and_then(|t| t.points.get(index as usize))
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| format!("#{index}"))
+}
+
+/// Which side of its piece a gap end faces.
+fn turn_name(turn: u8) -> &'static str {
+    match turn & 3 {
+        0 => "+X side",
+        1 => "-Z side",
+        2 => "-X side",
+        _ => "+Z side",
+    }
+}
+
+/// The bottom edge of a gap end's trigger wall, as two (x, z) points in game
+/// units. Follows the game's `gap_compute_edges` (0x004410e0): the wall
+/// stands on one side of the piece's footprint, turned by `turn`, and reaches
+/// `before` and `after` cells past it.
+fn gap_end_edge(end: &parked_prk::GapEnd, footprint: (i32, i32), size: (u32, u32)) -> [(i32, i32); 2] {
+    let (w, d) = (footprint.0 * CELL_SIZE, footprint.1 * CELL_SIZE);
+    let x = (end.x as i32 - size.0 as i32 / 2) * CELL_SIZE;
+    let z = (size.1 as i32 / 2 - end.z as i32) * CELL_SIZE;
+    let before = end.before as i32 * CELL_SIZE;
+    let after = end.after as i32 * CELL_SIZE;
+    match end.turn & 3 {
+        0 => [(x + w, z - d - before), (x + w, z + after)],
+        1 => [(x - after, z), (x + w + before, z)],
+        2 => [(x, z - d - after), (x, z + before)],
+        _ => [(x - before, z - d), (x + w + after, z - d)],
+    }
+}
+
+/// Footprint of the piece a gap end sits on, turned; 1 x 1 if there is none.
+fn end_footprint(editor: &Editor, end: &parked_prk::GapEnd) -> (i32, i32) {
+    editor
+        .pieces
+        .iter()
+        .find(|p| (p.x, p.z, p.layer) == (end.x as i32, end.z as i32, end.layer as i32))
+        .and_then(|p| editor.shapes.get(&p.piece_id).map(|s| s.footprint(p.rotation)))
+        .unwrap_or((1, 1))
+}
+
+/// Draw every used gap: each end as a wall on its piece's side (shorter than
+/// the game's, which stands about 24 layers tall), and an arrow from the
+/// first end to the second.
+fn draw_gaps(
+    editor: Option<Res<Editor>>,
+    view: Res<GapView>,
+    mut gizmos: Gizmos<GapGizmos>,
+    mut selected_gizmos: Gizmos<SelectedGapGizmos>,
+) {
+    let Some(editor) = editor.as_deref() else { return };
+    if !view.show {
+        return;
+    }
+    let Ok(size) = editor.base.size() else { return };
+    const WALL: f32 = CELL_SIZE as f32 * SCENE_SCALE;
+    for (index, item) in used_gaps(editor) {
+        let colour = gap_colour(editor, parked_prk::item_gap_type(&item));
+        let chosen = view.selected == Some(index);
+        let mut centres = Vec::with_capacity(2);
+        for e in 0..2 {
+            let end = parked_prk::item_gap_end(&item, e);
+            let [a, b] = gap_end_edge(&end, end_footprint(editor, &end), size);
+            let y = (end.layer as i32 * LAYER_HEIGHT) as f32 * SCENE_SCALE + 0.03;
+            let p = |(x, z): (i32, i32), up: f32| {
+                Vec3::new(x as f32 * SCENE_SCALE, y + up, z as f32 * SCENE_SCALE)
+            };
+            let corners = [p(a, 0.0), p(b, 0.0), p(b, WALL), p(a, WALL), p(a, 0.0)];
+            if chosen {
+                selected_gizmos.linestrip(corners, colour);
+                selected_gizmos.line(corners[0], corners[2], Color::WHITE);
+                selected_gizmos.line(corners[1], corners[3], Color::WHITE);
+            } else {
+                gizmos.linestrip(corners, colour);
+                gizmos.line(corners[0], corners[2], colour);
+                gizmos.line(corners[1], corners[3], colour);
+            }
+            centres.push((corners[0] + corners[2]) * 0.5);
+        }
+        if chosen {
+            selected_gizmos.arrow(centres[0], centres[1], Color::WHITE);
+        } else {
+            gizmos.arrow(centres[0], centres[1], colour.with_alpha(0.7));
+        }
+    }
+}
+
+/// The Gaps section of the left panel: every used gap; picking one
+/// highlights it in the park.
+fn gaps_list(ui: &mut egui::Ui, editor: &Editor, view: &mut GapView) {
+    let gaps = used_gaps(editor);
+    ui.heading(format!("Gaps ({}/{})", gaps.len(), parked_prk::NUM_ITEMS));
+    if gaps.is_empty() {
+        ui.label("No gaps in this park.");
+        return;
+    }
+    for (index, item) in &gaps {
+        let label = format!(
+            "{}  ({}, {})",
+            parked_prk::item_name(item),
+            gap_type_name(editor, parked_prk::item_gap_type(item)),
+            gap_points(editor, parked_prk::item_points_index(item)),
+        );
+        let chosen = view.selected == Some(*index);
+        let swatch = gap_colour(editor, parked_prk::item_gap_type(item)).to_srgba();
+        ui.horizontal(|ui| {
+            ui.colored_label(
+                egui::Color32::from_rgb(
+                    (swatch.red * 255.0) as u8,
+                    (swatch.green * 255.0) as u8,
+                    (swatch.blue * 255.0) as u8,
+                ),
+                "\u{25a0}",
+            );
+            if ui.selectable_label(chosen, label).clicked() {
+                view.selected = if chosen { None } else { Some(*index) };
+            }
+        });
+        if chosen {
+            for e in 0..2 {
+                let end = parked_prk::item_gap_end(item, e);
+                ui.label(format!(
+                    "    End {}: cell ({}, {}), layer {}, {}, reach {} / {}",
+                    e + 1,
+                    end.x,
+                    end.z,
+                    end.layer,
+                    turn_name(end.turn),
+                    end.before,
+                    end.after,
+                ));
+            }
+        }
     }
 }
 
