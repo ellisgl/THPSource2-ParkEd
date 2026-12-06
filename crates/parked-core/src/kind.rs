@@ -12,6 +12,12 @@ pub const KIND_NO_FLOOR: u8 = 0x02;
 pub const KIND_SUNKEN: u8 = 0x04;
 /// A piece that takes every layer it spans.
 pub const KIND_SOLID: u8 = 0x10;
+/// A piece that cannot hold a gap end (the start points, the gap piece).
+pub const KIND_NO_GAP: u8 = 0x20;
+
+/// The park editor's "Gap creation piece" (theme 0 id): it switches the
+/// editor to making gaps and is never placed as a piece.
+pub const GAP_PIECE_ID: u8 = 0x94;
 
 // Specially handled pieces, as theme 0 IDs. One per layer (0..5).
 //

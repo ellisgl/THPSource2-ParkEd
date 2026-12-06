@@ -21,7 +21,7 @@ use clap::Parser;
 
 use parked_core::{
     build_park, cell_at, position_of, gaps_by_piece, layout, BuildReport, ParkPiece, PieceShape, Placement,
-    FILL_2X1_IDS, FILL_2X2_IDS, FILL_IDS, KIND_SOLID,
+    FILL_2X1_IDS, FILL_2X2_IDS, FILL_IDS, GAP_PIECE_ID, KIND_NO_GAP, KIND_SOLID,
 };
 use parked_data::psx::{PsxLibrary, PsxModel};
 use parked_data::{GapTables, PieceTables, TextureLibrary};
@@ -255,6 +255,66 @@ impl Editor {
         }
     }
 
+    /// Why the piece at `key` cannot hold a gap end, or `None` if it can. As
+    /// in the game: it must be the top piece of its cell, may not already
+    /// hold an end, and its kind must allow one.
+    fn gap_end_problem(&self, key: PieceKey) -> Option<String> {
+        let Some(piece) = self.pieces.iter().find(|p| (p.x, p.z, p.layer) == (key.x, key.z, key.layer)) else {
+            return Some("pick a piece, not the floor".into());
+        };
+        let theme = self.base.theme;
+        let name = self.tables.name(piece.piece_id, theme);
+        if self.tables.kind(piece.piece_id, theme) & KIND_NO_GAP != 0 {
+            return Some(format!("a {name} cannot hold a gap end"));
+        }
+        if self.pieces.iter().any(|p| p.x == key.x && p.z == key.z && p.layer > key.layer) {
+            return Some("pick the top piece of the cell".into());
+        }
+        if !piece.gap_ends.is_empty() {
+            return Some(format!("this {name} already holds a gap end"));
+        }
+        None
+    }
+
+    /// A free gap record, if the park has one.
+    fn free_gap(&self) -> Option<usize> {
+        self.base.items.iter().position(|item| !parked_prk::item_is_used(item))
+    }
+
+    /// Make a gap from the piece at `first` to the piece at `second`, as the
+    /// game's `add_item` does: an Air gap (the first type), no reach, and each
+    /// end turned toward the other. Returns the record index.
+    fn create_gap(&mut self, first: PieceKey, second: PieceKey) -> Option<usize> {
+        let index = self.free_gap()?;
+        let number = self.gap_tables.as_ref().map(|t| t.types[0].0).unwrap_or(0x17);
+        let (dx, dz) = (second.x - first.x, second.z - first.z);
+        let (turn0, turn1) = if dx.abs() > dz.abs() {
+            if dx < 0 { (2, 0) } else { (0, 2) }
+        } else if dz < 0 {
+            (1, 3)
+        } else {
+            (3, 1)
+        };
+        let cell = |k: PieceKey| (k.x.clamp(0, 255) as u8, k.layer.clamp(0, 255) as u8, k.z.clamp(0, 255) as u8);
+        let (a, b) = (cell(first), cell(second));
+        self.edit_gap(index, |item| {
+            *item = parked_prk::item_with_end(item, 0, a.0, a.1, a.2);
+            *item = parked_prk::item_with_end(item, 1, b.0, b.1, b.2);
+            parked_prk::set_gap_end_shape(item, 0, turn0, 0, 0);
+            parked_prk::set_gap_end_shape(item, 1, turn1, 0, 0);
+            parked_prk::set_gap_type(item, number);
+            if parked_prk::item_points_index(item) > 15 {
+                parked_prk::set_points_index(item, 0);
+            }
+        });
+        for (key, end) in [(first, 0u8), (second, 1u8)] {
+            if let Some(p) = self.pieces.iter_mut().find(|p| (p.x, p.z, p.layer) == (key.x, key.z, key.layer)) {
+                p.gap_ends.push((index as u8, end));
+            }
+        }
+        Some(index)
+    }
+
     /// Free gap record `index` and let go of the pieces' claims on it.
     fn delete_gap(&mut self, index: usize) {
         self.edit_gap(index, |item| *item = parked_prk::item_freed(item));
@@ -312,11 +372,14 @@ struct GapView {
     show: bool,
     /// The name being typed for gap `.0`.
     name_edit: Option<(usize, String)>,
+    /// Making a new gap: `Some(None)` waits for the first end's piece,
+    /// `Some(Some(key))` for the second.
+    creating: Option<Option<PieceKey>>,
 }
 
 impl Default for GapView {
     fn default() -> Self {
-        Self { selected: None, show: true, name_edit: None }
+        Self { selected: None, show: true, name_edit: None, creating: None }
     }
 }
 
@@ -576,6 +639,7 @@ fn build_palette(
             !FILL_IDS.contains(&r.ids[0])
                 && !FILL_2X1_IDS.contains(&r.ids[0])
                 && !FILL_2X2_IDS.contains(&r.ids[0])
+                && r.ids[0] != GAP_PIECE_ID
         })
         .filter(|r| shapes.contains_key(&r.ids[t]))
         .filter(|r| tables.list_position(r.ids[t] as u16, park.theme).is_ok())
@@ -1116,6 +1180,7 @@ fn orbit_camera(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn on_pick(
     event: On<Pointer<Click>>,
     mut selection: ResMut<Selection>,
@@ -1123,12 +1188,49 @@ fn on_pick(
     mut editor: Option<ResMut<Editor>>,
     mut reload: ResMut<ReloadRequest>,
     mut status: ResMut<StatusMessage>,
+    mut gap_view: ResMut<GapView>,
     q_info: Query<&PieceInfo>,
 ) {
     if event.button != PointerButton::Primary {
         return;
     }
     let entity = event.event().entity;
+
+    // Making a gap: each click picks the piece for an end.
+    if let (Some(first), Some(editor)) = (gap_view.creating, editor.as_mut()) {
+        let Ok(info) = q_info.get(entity) else { return };
+        let key = PieceKey { x: info.x as i32, z: info.z as i32, layer: info.layer as i32 };
+        let problem = if info.is_floor {
+            Some("pick a piece, not the floor".to_string())
+        } else if first == Some(key) {
+            Some("pick a different piece for the second end".to_string())
+        } else {
+            editor.gap_end_problem(key)
+        };
+        if let Some(problem) = problem {
+            status.0 = format!("Can't put a gap end here: {problem}");
+            return;
+        }
+        match first {
+            None => {
+                gap_view.creating = Some(Some(key));
+                status.0 = "Now click the piece for the gap's second end.".into();
+            }
+            Some(first) => {
+                gap_view.creating = None;
+                match editor.create_gap(first, key) {
+                    Some(index) => {
+                        gap_view.selected = Some(index);
+                        gap_view.name_edit = None;
+                        status.0 = "Gap made. Set its name, type and points in the Gaps list.".into();
+                        *reload = ReloadRequest::FromEditor;
+                    }
+                    None => status.0 = "The park already has 10 gaps.".into(),
+                }
+            }
+        }
+        return;
+    }
 
     // With a brush armed, a click places a piece instead of selecting.
     if let (Some(piece_id), Some(editor)) = (brush.piece, editor.as_mut()) {
@@ -1353,6 +1455,7 @@ fn handle_edit_input(
     mut reload: ResMut<ReloadRequest>,
     q_info: Query<&PieceInfo>,
     q_camera: Query<&OrbitCamera>,
+    mut gap_view: ResMut<GapView>,
 ) {
     if focus.keyboard {
         return;
@@ -1379,7 +1482,9 @@ fn handle_edit_input(
     }
 
     if keys.just_pressed(KeyCode::Escape) {
-        if brush.piece.is_some() {
+        if gap_view.creating.is_some() {
+            gap_view.creating = None;
+        } else if brush.piece.is_some() {
             brush.piece = None;
         } else {
             selection.current = None;
@@ -1725,7 +1830,7 @@ fn info_panel(
             ui.label(
                 "Left-click: select\nRight-drag: orbit\nScroll: zoom\n\
                  R / Shift+R: rotate\nArrows: move (relative to view)\nQ/E (or PgUp/PgDn): layer\nDelete or X: remove\n\
-                 Ctrl+Z / Ctrl+Y: undo / redo\nEsc: stop placing / deselect",
+                 Ctrl+Z / Ctrl+Y: undo / redo\nEsc: stop placing / cancel gap / deselect",
             );
             ui.separator();
             ui.heading("Selection");
@@ -1756,6 +1861,7 @@ fn palette_panel(
     mut brush: ResMut<Brush>,
     mut focus: ResMut<UiFocus>,
     preview: Res<PreviewState>,
+    mut gap_view: ResMut<GapView>,
 ) {
     let Ok(ctx) = contexts.ctx_mut() else { return };
     egui::SidePanel::right("palette")
@@ -1799,6 +1905,7 @@ fn palette_panel(
                         .clicked()
                     {
                         brush.piece = if armed { None } else { Some(*id) };
+                        gap_view.creating = None;
                     }
                 }
             });
@@ -1912,10 +2019,28 @@ fn draw_gaps(
     mut selected_gizmos: Gizmos<SelectedGapGizmos>,
 ) {
     let Some(editor) = editor.as_deref() else { return };
+    let Ok(size) = editor.base.size() else { return };
+    // While making a gap, ring the piece already picked for the first end.
+    if let Some(Some(key)) = view.creating {
+        let end = parked_prk::GapEnd {
+            x: key.x as u8,
+            layer: key.layer as u8,
+            z: key.z as u8,
+            turn: 0,
+            before: 0,
+            after: 0,
+        };
+        let (w, d) = end_footprint(editor, &end);
+        let x0 = (key.x - size.0 as i32 / 2) * CELL_SIZE;
+        let z0 = (size.1 as i32 / 2 - key.z) * CELL_SIZE;
+        let y = (key.layer * LAYER_HEIGHT) as f32 * SCENE_SCALE + 0.05;
+        let p = |x: i32, z: i32| Vec3::new(x as f32 * SCENE_SCALE, y, z as f32 * SCENE_SCALE);
+        let (x1, z1) = (x0 + w * CELL_SIZE, z0 - d * CELL_SIZE);
+        selected_gizmos.linestrip([p(x0, z0), p(x1, z0), p(x1, z1), p(x0, z1), p(x0, z0)], Color::WHITE);
+    }
     if !view.show {
         return;
     }
-    let Ok(size) = editor.base.size() else { return };
     const WALL: f32 = CELL_SIZE as f32 * SCENE_SCALE;
     for (index, item) in used_gaps(editor) {
         let colour = gap_colour(editor, parked_prk::item_gap_type(&item));
@@ -1975,6 +2100,31 @@ fn reach_fits(
 fn gaps_list(ui: &mut egui::Ui, editor: &mut Editor, view: &mut GapView) {
     let gaps = used_gaps(editor);
     ui.heading(format!("Gaps ({}/{})", gaps.len(), parked_prk::NUM_ITEMS));
+    match view.creating {
+        Some(first) => {
+            ui.colored_label(
+                egui::Color32::LIGHT_BLUE,
+                if first.is_none() {
+                    "Click the piece for the first end."
+                } else {
+                    "Click the piece for the second end."
+                },
+            );
+            if ui.button("Cancel (Esc)").clicked() {
+                view.creating = None;
+            }
+        }
+        None => {
+            let free = editor.free_gap().is_some();
+            let button = ui
+                .add_enabled(free, egui::Button::new("New gap"))
+                .on_disabled_hover_text("A park holds at most 10 gaps.");
+            if button.clicked() {
+                view.creating = Some(None);
+                view.selected = None;
+            }
+        }
+    }
     if gaps.is_empty() {
         ui.label("No gaps in this park.");
         return;

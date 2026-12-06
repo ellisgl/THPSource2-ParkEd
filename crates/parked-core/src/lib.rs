@@ -14,7 +14,7 @@ pub mod shape;
 
 pub use build::{build_park, gaps_by_piece, BuildReport, ParkPiece};
 pub use kind::{
-    FILL_2X1_IDS, FILL_2X2_IDS, FILL_IDS, KIND_NO_FLOOR, KIND_NO_HIDING, KIND_SOLID, KIND_SUNKEN,
+    FILL_2X1_IDS, FILL_2X2_IDS, FILL_IDS, GAP_PIECE_ID, KIND_NO_FLOOR, KIND_NO_GAP, KIND_NO_HIDING, KIND_SOLID, KIND_SUNKEN,
     MAX_HORSE_STARTS, START_HORSE_ID, START_P1_ID, START_P2_ID,
 };
 pub use layout::{floor_grid, layout, piece_grid, Grid, LayerSlot, LayerStack};
