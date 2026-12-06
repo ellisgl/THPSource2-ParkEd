@@ -4,3 +4,8 @@ Cargo.lock.bak
 
 # User-local game data pointers
 .parked-local.toml
+
+# Screenshots and scratch files
+Screenshot_*
+*.png
+!docs/**/*.png
