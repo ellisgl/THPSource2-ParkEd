@@ -815,6 +815,7 @@ fn apply_selection_highlight(
 
 /// Keyboard edit actions: undo/redo, brush control, and edits on the
 /// selected piece.
+#[allow(clippy::too_many_arguments)]
 fn handle_edit_input(
     keys: Res<ButtonInput<KeyCode>>,
     focus: Res<UiFocus>,
@@ -823,6 +824,7 @@ fn handle_edit_input(
     mut brush: ResMut<Brush>,
     mut reload: ResMut<ReloadRequest>,
     q_info: Query<&PieceInfo>,
+    q_camera: Query<&OrbitCamera>,
 ) {
     if focus.keyboard {
         return;
@@ -889,21 +891,24 @@ fn handle_edit_input(
         0
     };
 
-    let mut dx = 0i32;
-    let mut dz = 0i32;
-    let mut dy = 0i32;
+    // Arrows move relative to the view: Up is away from the camera, Right is
+    // screen-right, each snapped to the nearest grid axis.
+    let mut screen = Vec2::ZERO;
     if keys.just_pressed(KeyCode::ArrowLeft) {
-        dx -= 1;
+        screen.x -= 1.0;
     }
     if keys.just_pressed(KeyCode::ArrowRight) {
-        dx += 1;
+        screen.x += 1.0;
     }
     if keys.just_pressed(KeyCode::ArrowUp) {
-        dz -= 1;
+        screen.y += 1.0;
     }
     if keys.just_pressed(KeyCode::ArrowDown) {
-        dz += 1;
+        screen.y -= 1.0;
     }
+    let yaw = q_camera.single().map(|c| c.yaw).unwrap_or(0.0);
+    let (dx, dz) = view_to_cell_step(screen, yaw);
+    let mut dy = 0i32;
     if keys.just_pressed(KeyCode::KeyE) || keys.just_pressed(KeyCode::PageUp) {
         dy += 1;
     }
@@ -922,6 +927,24 @@ fn handle_edit_input(
     piece.layer += dy;
     selection.sticky_key = Some(PieceKey { x: piece.x, z: piece.z, layer: piece.layer });
     *reload = ReloadRequest::FromEditor;
+}
+
+/// Turn a screen-space step (x right, y away from the camera) into a cell
+/// step along the grid axis closest to it, for a camera at `yaw`.
+fn view_to_cell_step(screen: Vec2, yaw: f32) -> (i32, i32) {
+    if screen == Vec2::ZERO {
+        return (0, 0);
+    }
+    // Camera forward and right on the ground plane, as world (X, Z).
+    let forward = Vec2::new(-yaw.sin(), -yaw.cos());
+    let right = Vec2::new(yaw.cos(), -yaw.sin());
+    let world = right * screen.x + forward * screen.y;
+    // Cell x runs along world +X; cell z runs along world -Z.
+    if world.x.abs() >= world.y.abs() {
+        (world.x.signum() as i32, 0)
+    } else {
+        (0, -(world.y.signum() as i32))
+    }
 }
 
 // --- UI ----------------------------------------------------------------------
@@ -1147,7 +1170,7 @@ fn info_panel(
             ui.separator();
             ui.label(
                 "Left-click: select\nRight-drag: orbit\nScroll: zoom\n\
-                 R / Shift+R: rotate\nArrows: move XZ\nQ/E (or PgUp/PgDn): layer\nDelete or X: remove\n\
+                 R / Shift+R: rotate\nArrows: move (relative to view)\nQ/E (or PgUp/PgDn): layer\nDelete or X: remove\n\
                  Ctrl+Z / Ctrl+Y: undo / redo\nEsc: stop placing / deselect",
             );
             ui.separator();
@@ -1233,5 +1256,27 @@ fn save_paths_on_change(paths: Res<Paths>, mut status: ResMut<StatusMessage>) {
     }
     if let Err(e) = paths.save() {
         status.0 = format!("could not save paths: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::view_to_cell_step;
+    use bevy::math::Vec2;
+    use std::f32::consts::FRAC_PI_2;
+
+    #[test]
+    fn arrows_follow_the_view() {
+        let up = Vec2::new(0.0, 1.0);
+        let right = Vec2::new(1.0, 0.0);
+        // yaw 0: camera on +Z looking -Z; away is world -Z, i.e. cell +z.
+        assert_eq!(view_to_cell_step(up, 0.0), (0, 1));
+        assert_eq!(view_to_cell_step(right, 0.0), (1, 0));
+        // Turned a quarter: camera on +X looking -X; away is cell -x.
+        assert_eq!(view_to_cell_step(up, FRAC_PI_2), (-1, 0));
+        assert_eq!(view_to_cell_step(right, FRAC_PI_2), (0, 1));
+        // Close to an axis snaps to it.
+        assert_eq!(view_to_cell_step(up, 0.3), (0, 1));
+        assert_eq!(view_to_cell_step(Vec2::ZERO, 1.0), (0, 0));
     }
 }
