@@ -15,7 +15,8 @@ use bevy_egui::{egui, EguiContexts, EguiPlugin, EguiPrimaryContextPass};
 use clap::Parser;
 
 use parked_core::{
-    build_park, gaps_by_piece, layout, BuildReport, ParkPiece, PieceShape, Placement,
+    build_park, cell_at, gaps_by_piece, layout, BuildReport, ParkPiece, PieceShape, Placement,
+    FILL_2X1_IDS, FILL_2X2_IDS, FILL_IDS, KIND_SOLID,
 };
 use parked_data::psx::{PsxLibrary, PsxModel};
 use parked_data::PieceTables;
@@ -23,6 +24,8 @@ use parked_prk::{Park, CELL_SIZE, LAYER_HEIGHT, NUM_LAYERS};
 
 /// One game-unit maps to `SCENE_SCALE` world units.
 const SCENE_SCALE: f32 = 0.01;
+/// How many undo steps to keep.
+const UNDO_LIMIT: usize = 200;
 
 #[derive(Parser, Debug, Clone)]
 #[command(
@@ -40,13 +43,21 @@ struct Cli {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let paths = Paths { prk: cli.prk, exe: cli.exe, data_dir: cli.data_dir };
+    // Paths given on the command line win over the ones saved last time.
+    let saved = Paths::load_saved();
+    let paths = Paths {
+        prk: cli.prk.or(saved.prk),
+        exe: cli.exe.or(saved.exe),
+        data_dir: cli.data_dir.or(saved.data_dir),
+    };
 
     App::new()
         .insert_resource(paths)
         .insert_resource(ClearColor(Color::srgb(0.08, 0.09, 0.12)))
         .init_resource::<Selection>()
         .init_resource::<ReloadRequest>()
+        .init_resource::<Brush>()
+        .init_resource::<UiFocus>()
         .add_plugins(DefaultPlugins)
         .add_plugins(MeshPickingPlugin)
         .add_plugins(EguiPlugin::default())
@@ -58,9 +69,10 @@ fn main() -> anyhow::Result<()> {
                 handle_edit_input,
                 orbit_camera,
                 apply_selection_highlight,
+                save_paths_on_change,
             ),
         )
-        .add_systems(EguiPrimaryContextPass, (menu_bar, info_panel))
+        .add_systems(EguiPrimaryContextPass, (menu_bar, info_panel, palette_panel).chain())
         .run();
     Ok(())
 }
@@ -75,6 +87,50 @@ struct Paths {
 }
 
 impl Paths {
+    /// `<config dir>/parked/paths.txt`, one `key=path` per line.
+    fn config_file() -> Option<PathBuf> {
+        let base = if cfg!(windows) {
+            std::env::var_os("APPDATA").map(PathBuf::from)
+        } else {
+            std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        }?;
+        Some(base.join("parked").join("paths.txt"))
+    }
+
+    fn load_saved() -> Self {
+        let mut out = Self::default();
+        let Some(text) = Self::config_file().and_then(|f| std::fs::read_to_string(f).ok()) else {
+            return out;
+        };
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else { continue };
+            let value = Some(PathBuf::from(value));
+            match key.trim() {
+                "prk" => out.prk = value,
+                "exe" => out.exe = value,
+                "data_dir" => out.data_dir = value,
+                _ => (),
+            }
+        }
+        out
+    }
+
+    fn save(&self) -> std::io::Result<()> {
+        let Some(file) = Self::config_file() else { return Ok(()) };
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut text = String::new();
+        for (key, value) in [("prk", &self.prk), ("exe", &self.exe), ("data_dir", &self.data_dir)] {
+            if let Some(p) = value {
+                text.push_str(&format!("{key}={}\n", p.display()));
+            }
+        }
+        std::fs::write(file, text)
+    }
+
     fn effective_data_dir(&self) -> Option<PathBuf> {
         self.data_dir
             .clone()
@@ -105,6 +161,65 @@ struct Editor {
     source: PathBuf,
     /// Latest build report, for the info panel.
     last_report: Option<BuildReport>,
+    /// Pieces the user can place in this theme: `(piece_id, name)`.
+    palette: Vec<(u8, String)>,
+    /// Snapshots of `pieces` before each edit.
+    undo: Vec<Vec<ParkPiece>>,
+    redo: Vec<Vec<ParkPiece>>,
+    /// Frame the camera on the park at the next render (fresh load only).
+    needs_frame: bool,
+}
+
+impl Editor {
+    /// Record the current pieces before an edit.
+    fn checkpoint(&mut self) {
+        self.undo.push(self.pieces.clone());
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.dirty = true;
+    }
+
+    fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo.pop() else { return false };
+        self.redo.push(std::mem::replace(&mut self.pieces, prev));
+        self.dirty = true;
+        true
+    }
+
+    fn redo(&mut self) -> bool {
+        let Some(next) = self.redo.pop() else { return false };
+        self.undo.push(std::mem::replace(&mut self.pieces, next));
+        self.dirty = true;
+        true
+    }
+
+    fn place(&mut self, piece_id: u8, x: i32, z: i32, layer: i32, rotation: u8) {
+        self.checkpoint();
+        let name = self.tables.name(piece_id, self.base.theme);
+        self.pieces.push(
+            ParkPiece::new(piece_id, x, z, layer, rotation)
+                .with_label(format!("{name}@({x},{z},{layer})")),
+        );
+    }
+}
+
+/// The piece the palette has armed for placing, if any.
+#[derive(Resource, Default)]
+struct Brush {
+    piece: Option<u8>,
+    rotation: u8,
+    filter: String,
+}
+
+/// What egui is using this frame, so the 3D controls can stay out of its way.
+#[derive(Resource, Default)]
+struct UiFocus {
+    /// A text field has focus.
+    keyboard: bool,
+    /// The pointer is over a panel or menu.
+    pointer: bool,
 }
 
 /// Non-fatal UI state when there is no loaded park yet.
@@ -219,6 +334,7 @@ fn load_editor_from_disk(paths: &Paths) -> anyhow::Result<Editor> {
     }
 
     let pieces = extract_pieces_from_park(&park, &tables)?;
+    let palette = build_palette(&park, &tables, &shapes);
 
     Ok(Editor {
         base: park,
@@ -229,7 +345,37 @@ fn load_editor_from_disk(paths: &Paths) -> anyhow::Result<Editor> {
         dirty: false,
         source: prk_path.clone(),
         last_report: None,
+        palette,
+        undo: Vec::new(),
+        redo: Vec::new(),
+        needs_frame: true,
     })
+}
+
+/// Every piece of the park's theme that a `.prk` can store, minus the
+/// generated floor fill, sorted by name.
+fn build_palette(
+    park: &Park,
+    tables: &PieceTables,
+    shapes: &HashMap<u8, PieceShape>,
+) -> Vec<(u8, String)> {
+    let t = park.theme as usize;
+    let mut out: Vec<(u8, String)> = tables
+        .records()
+        .iter()
+        .filter(|r| t < r.ids.len())
+        .filter(|r| {
+            !FILL_IDS.contains(&r.ids[0])
+                && !FILL_2X1_IDS.contains(&r.ids[0])
+                && !FILL_2X2_IDS.contains(&r.ids[0])
+        })
+        .filter(|r| shapes.contains_key(&r.ids[t]))
+        .filter(|r| tables.list_position(r.ids[t] as u16, park.theme).is_ok())
+        .map(|r| (r.ids[t], r.name.clone()))
+        .collect();
+    out.sort_by_key(|p| p.1.to_lowercase());
+    out.dedup_by_key(|p| p.0);
+    out
 }
 
 /// Extract the editor-side piece list from a freshly loaded Park: one
@@ -365,11 +511,14 @@ fn handle_reload(
                 selection.dirty = true;
             }
 
-            if let Ok((mut orbit, mut transform)) = camera.single_mut() {
-                if let Some((focus, span)) = placement_bounds(&placements) {
-                    orbit.focus = focus;
-                    orbit.distance = span * 1.3;
-                    *transform = orbit_transform(&orbit);
+            if editor.needs_frame {
+                editor.needs_frame = false;
+                if let Ok((mut orbit, mut transform)) = camera.single_mut() {
+                    if let Some((focus, span)) = placement_bounds(&placements) {
+                        orbit.focus = focus;
+                        orbit.distance = span * 1.3;
+                        *transform = orbit_transform(&orbit);
+                    }
                 }
             }
         }
@@ -541,6 +690,7 @@ fn orbit_transform(c: &OrbitCamera) -> Transform {
 // --- Systems -----------------------------------------------------------------
 
 fn orbit_camera(
+    focus: Res<UiFocus>,
     buttons: Res<ButtonInput<MouseButton>>,
     mut motion: MessageReader<MouseMotion>,
     mut wheel: MessageReader<MouseWheel>,
@@ -549,6 +699,12 @@ fn orbit_camera(
     let Ok((mut orbit, mut transform)) = q.single_mut() else {
         return;
     };
+    // Scrolling or dragging over a panel belongs to the panel.
+    if focus.pointer {
+        motion.clear();
+        wheel.clear();
+        return;
+    }
     let mut changed = false;
     if buttons.pressed(MouseButton::Right) || buttons.pressed(MouseButton::Middle) {
         for ev in motion.read() {
@@ -568,8 +724,58 @@ fn orbit_camera(
     }
 }
 
-fn on_pick(event: On<Pointer<Click>>, mut selection: ResMut<Selection>) {
-    selection.current = Some(event.event().entity);
+fn on_pick(
+    event: On<Pointer<Click>>,
+    mut selection: ResMut<Selection>,
+    brush: Res<Brush>,
+    mut editor: Option<ResMut<Editor>>,
+    mut reload: ResMut<ReloadRequest>,
+    q_info: Query<&PieceInfo>,
+) {
+    if event.button != PointerButton::Primary {
+        return;
+    }
+    let entity = event.event().entity;
+
+    // With a brush armed, a click places a piece instead of selecting.
+    if let (Some(piece_id), Some(editor)) = (brush.piece, editor.as_mut()) {
+        let Ok(info) = q_info.get(entity) else { return };
+        let Ok(size) = editor.base.size() else { return };
+        let (x, z) = match event.hit.position {
+            Some(hit) => {
+                // Back to game units (y down), then to the cell under the hit.
+                let game = (
+                    (hit.x / SCENE_SCALE).round() as i32,
+                    (-hit.y / SCENE_SCALE).round() as i32,
+                    (hit.z / SCENE_SCALE).round() as i32,
+                );
+                let (cx, cz, _) = cell_at(game, size);
+                (cx, cz)
+            }
+            None => (info.x as i32, info.z as i32),
+        };
+        // On the floor: that layer. On a piece: on top of it if it is solid,
+        // otherwise the next layer up.
+        let layer = if info.is_floor {
+            info.layer as i32
+        } else {
+            let theme = editor.base.theme;
+            let solid = editor.tables.kind(info.piece_id as u8, theme) & KIND_SOLID != 0;
+            let height = editor
+                .shapes
+                .get(&(info.piece_id as u8))
+                .map(|s| s.layers)
+                .unwrap_or(1);
+            info.layer as i32 + if solid { height } else { 1 }
+        };
+        editor.place(piece_id, x, z, layer, brush.rotation);
+        selection.sticky_key = Some(PieceKey { x, z, layer });
+        selection.current = None;
+        *reload = ReloadRequest::FromEditor;
+        return;
+    }
+
+    selection.current = Some(entity);
     selection.dirty = true;
 }
 
@@ -607,15 +813,60 @@ fn apply_selection_highlight(
     }
 }
 
-/// Keyboard edit actions on the selected piece.
+/// Keyboard edit actions: undo/redo, brush control, and edits on the
+/// selected piece.
 fn handle_edit_input(
     keys: Res<ButtonInput<KeyCode>>,
+    focus: Res<UiFocus>,
     mut editor: Option<ResMut<Editor>>,
     mut selection: ResMut<Selection>,
+    mut brush: ResMut<Brush>,
     mut reload: ResMut<ReloadRequest>,
     q_info: Query<&PieceInfo>,
 ) {
+    if focus.keyboard {
+        return;
+    }
     let Some(ref mut editor) = editor else { return };
+    let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
+    let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+
+    if ctrl && keys.just_pressed(KeyCode::KeyZ) {
+        let done = if shift { editor.redo() } else { editor.undo() };
+        if done {
+            *reload = ReloadRequest::FromEditor;
+        }
+        return;
+    }
+    if ctrl && keys.just_pressed(KeyCode::KeyY) {
+        if editor.redo() {
+            *reload = ReloadRequest::FromEditor;
+        }
+        return;
+    }
+    if ctrl {
+        return;
+    }
+
+    if keys.just_pressed(KeyCode::Escape) {
+        if brush.piece.is_some() {
+            brush.piece = None;
+        } else {
+            selection.current = None;
+            selection.sticky_key = None;
+            selection.dirty = true;
+        }
+        return;
+    }
+
+    // With a brush armed, R turns the brush rather than the selection.
+    if brush.piece.is_some() {
+        if keys.just_pressed(KeyCode::KeyR) {
+            brush.rotation = (brush.rotation + if shift { 3 } else { 1 }) & 3;
+        }
+        return;
+    }
+
     let Some(entity) = selection.current else { return };
     let Ok(info) = q_info.get(entity) else { return };
     let Some(index) = info.editor_index else { return };
@@ -623,27 +874,20 @@ fn handle_edit_input(
         return;
     }
 
-    let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
-    let piece = &mut editor.pieces[index];
-    let mut changed = false;
-
     if keys.just_pressed(KeyCode::Delete) || keys.just_pressed(KeyCode::KeyX) {
+        editor.checkpoint();
         editor.pieces.remove(index);
-        editor.dirty = true;
         selection.sticky_key = None;
         selection.current = None;
         *reload = ReloadRequest::FromEditor;
         return;
     }
 
-    if keys.just_pressed(KeyCode::KeyR) {
-        piece.rotation = if shift {
-            (piece.rotation + 3) & 3
-        } else {
-            (piece.rotation + 1) & 3
-        };
-        changed = true;
-    }
+    let turn = if keys.just_pressed(KeyCode::KeyR) {
+        if shift { 3 } else { 1 }
+    } else {
+        0
+    };
 
     let mut dx = 0i32;
     let mut dz = 0i32;
@@ -666,18 +910,18 @@ fn handle_edit_input(
     if keys.just_pressed(KeyCode::KeyQ) || keys.just_pressed(KeyCode::PageDown) {
         dy -= 1;
     }
-    if dx != 0 || dz != 0 || dy != 0 {
-        piece.x += dx;
-        piece.z += dz;
-        piece.layer += dy;
-        selection.sticky_key = Some(PieceKey { x: piece.x, z: piece.z, layer: piece.layer });
-        changed = true;
+    if turn == 0 && dx == 0 && dz == 0 && dy == 0 {
+        return;
     }
 
-    if changed {
-        editor.dirty = true;
-        *reload = ReloadRequest::FromEditor;
-    }
+    editor.checkpoint();
+    let piece = &mut editor.pieces[index];
+    piece.rotation = (piece.rotation + turn) & 3;
+    piece.x += dx;
+    piece.z += dz;
+    piece.layer += dy;
+    selection.sticky_key = Some(PieceKey { x: piece.x, z: piece.z, layer: piece.layer });
+    *reload = ReloadRequest::FromEditor;
 }
 
 // --- UI ----------------------------------------------------------------------
@@ -762,6 +1006,34 @@ fn menu_bar(
                                 }
                                 Err(e) => status.0 = format!("save error: {e:#}"),
                             }
+                        }
+                    }
+                    ui.close();
+                }
+            });
+            ui.menu_button("Edit", |ui| {
+                let (can_undo, can_redo) = editor
+                    .as_deref()
+                    .map(|e| (!e.undo.is_empty(), !e.redo.is_empty()))
+                    .unwrap_or((false, false));
+                if ui
+                    .add_enabled(can_undo, egui::Button::new("Undo").shortcut_text("Ctrl+Z"))
+                    .clicked()
+                {
+                    if let Some(ref mut editor) = editor {
+                        if editor.undo() {
+                            *reload = ReloadRequest::FromEditor;
+                        }
+                    }
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(can_redo, egui::Button::new("Redo").shortcut_text("Ctrl+Y"))
+                    .clicked()
+                {
+                    if let Some(ref mut editor) = editor {
+                        if editor.redo() {
+                            *reload = ReloadRequest::FromEditor;
                         }
                     }
                     ui.close();
@@ -875,7 +1147,8 @@ fn info_panel(
             ui.separator();
             ui.label(
                 "Left-click: select\nRight-drag: orbit\nScroll: zoom\n\
-                 R / Shift+R: rotate\nArrows: move XZ\nQ/E (or PgUp/PgDn): layer\nDelete or X: remove",
+                 R / Shift+R: rotate\nArrows: move XZ\nQ/E (or PgUp/PgDn): layer\nDelete or X: remove\n\
+                 Ctrl+Z / Ctrl+Y: undo / redo\nEsc: stop placing / deselect",
             );
             ui.separator();
             ui.heading("Selection");
@@ -883,6 +1156,10 @@ fn info_panel(
                 Some(info) => {
                     let kind = if info.is_floor { "floor (generated)" } else { "piece" };
                     ui.label(format!("Kind: {kind}"));
+                    if let Some(editor) = editor.as_deref() {
+                        let name = editor.tables.name(info.piece_id as u8, editor.base.theme);
+                        ui.label(format!("Name: {name}"));
+                    }
                     ui.label(format!("Piece id: {} (0x{:02x})", info.piece_id, info.piece_id));
                     ui.label(format!("Cell: ({}, {})", info.x, info.z));
                     ui.label(format!("Layer: {}", info.layer));
@@ -893,4 +1170,68 @@ fn info_panel(
                 }
             }
         });
+}
+
+/// Right-hand list of placeable pieces. Picking one arms the brush.
+fn palette_panel(
+    mut contexts: EguiContexts,
+    editor: Option<Res<Editor>>,
+    mut brush: ResMut<Brush>,
+    mut focus: ResMut<UiFocus>,
+) {
+    let Ok(ctx) = contexts.ctx_mut() else { return };
+    egui::SidePanel::right("palette")
+        .default_width(240.0)
+        .show(ctx, |ui| {
+            ui.heading("Pieces");
+            let Some(editor) = editor.as_deref() else {
+                ui.label("Open a park to place pieces.");
+                return;
+            };
+            match brush.piece {
+                Some(id) => {
+                    let name = editor.tables.name(id, editor.base.theme);
+                    ui.label(format!("Placing: {name}"));
+                    ui.label(format!("Rotation: {} quarter turn(s) (R)", brush.rotation));
+                    if ui.button("Stop placing (Esc)").clicked() {
+                        brush.piece = None;
+                    }
+                }
+                None => {
+                    ui.label("Pick a piece, then click the park to place it.");
+                }
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("Filter:");
+                ui.text_edit_singleline(&mut brush.filter);
+            });
+            let needle = brush.filter.to_lowercase();
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for (id, name) in &editor.palette {
+                    if !needle.is_empty() && !name.to_lowercase().contains(&needle) {
+                        continue;
+                    }
+                    let armed = brush.piece == Some(*id);
+                    if ui
+                        .selectable_label(armed, format!("{name}  (0x{id:02x})"))
+                        .clicked()
+                    {
+                        brush.piece = if armed { None } else { Some(*id) };
+                    }
+                }
+            });
+        });
+    focus.keyboard = ctx.wants_keyboard_input();
+    focus.pointer = ctx.is_pointer_over_area() || ctx.wants_pointer_input();
+}
+
+/// Remember the chosen paths for the next run.
+fn save_paths_on_change(paths: Res<Paths>, mut status: ResMut<StatusMessage>) {
+    if !paths.is_changed() || paths.is_added() {
+        return;
+    }
+    if let Err(e) = paths.save() {
+        status.0 = format!("could not save paths: {e}");
+    }
 }
