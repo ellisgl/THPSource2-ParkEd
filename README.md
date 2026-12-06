@@ -20,9 +20,10 @@ the `SKED` files). ParkEd remembers both, and the last park you opened, in
 
 - **Parks:** open, create (any theme and size), save, save as, and revert to
   the saved file. It asks before throwing away unsaved changes.
-- **Pieces:** a searchable palette of the theme's pieces. Click to place, with
-  a preview that turns red where a piece can't go. Select, move, raise,
-  lower, rotate and delete pieces. Undo and redo.
+- **Pieces:** a searchable palette of the theme's pieces, each with a small
+  picture of the piece. Click to place, with a preview that turns red where
+  a piece can't go. Select, move, raise, lower, rotate and delete pieces.
+  Undo and redo.
 - **Gaps:** see a park's gaps drawn in the scene, edit a gap's name, type,
   points and reach, make new gaps by clicking the two pieces they join, and
   delete them.

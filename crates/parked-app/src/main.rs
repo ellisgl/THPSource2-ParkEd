@@ -7,18 +7,23 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use bevy::asset::RenderAssetUsages;
+use bevy::camera::primitives::MeshAabb;
+use bevy::camera::visibility::RenderLayers;
+use bevy::camera::RenderTarget;
+use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::image::ImageSampler;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::render::view::screenshot::{save_to_disk, Screenshot};
 use bevy::input::keyboard::KeyCode;
 use bevy::input::mouse::{MouseMotion, MouseWheel};
+use bevy::light::NotShadowCaster;
 use bevy::mesh::PrimitiveTopology;
 use bevy::picking::hover::HoverMap;
 use bevy::picking::mesh_picking::MeshPickingPlugin;
 use bevy::picking::pointer::PointerId;
 use bevy::picking::Pickable;
 use bevy::prelude::*;
-use bevy_egui::{egui, EguiContexts, EguiPlugin, EguiPrimaryContextPass};
+use bevy_egui::{egui, EguiContexts, EguiPlugin, EguiPrimaryContextPass, EguiTextureHandle};
 use clap::Parser;
 
 use parked_core::{
@@ -70,6 +75,7 @@ fn main() -> anyhow::Result<()> {
         .init_resource::<NewParkDialog>()
         .init_resource::<GapView>()
         .init_resource::<UnsavedPrompt>()
+        .init_resource::<Thumbnails>()
         .init_gizmo_group::<GapGizmos>()
         .init_gizmo_group::<SelectedGapGizmos>()
         // The window's close button asks first when there are unsaved changes
@@ -93,6 +99,7 @@ fn main() -> anyhow::Result<()> {
                 dev_screenshot,
                 draw_gaps,
                 on_close_requested,
+                build_thumbnails.after(handle_reload),
             ),
         )
         .add_systems(EguiPrimaryContextPass, (menu_bar, info_panel, palette_panel).chain())
@@ -372,6 +379,39 @@ struct PieceMeshes {
     /// One material over the theme's texture atlas; `None` without textures.
     textured: Option<Handle<StandardMaterial>>,
 }
+
+/// Small renders of the palette's pieces, made once for each set of piece
+/// meshes (that is, each loaded park), shown beside the names.
+#[derive(Resource, Default)]
+struct Thumbnails {
+    by_id: HashMap<u8, egui::TextureId>,
+    images: Vec<Handle<Image>>,
+    /// Thumbnails still to render, a few at a time: a camera each costs
+    /// a frame time, and the whole palette at once made the app crawl.
+    queue: Vec<ThumbnailJob>,
+    /// The pieces and cameras rendering the current batch.
+    entities: Vec<Entity>,
+    frames_left: u32,
+    /// Whether a batch has rendered since the meshes were built, so the
+    /// material's shaders are ready.
+    warm: bool,
+    material: Option<Handle<StandardMaterial>>,
+}
+
+struct ThumbnailJob {
+    mesh: Handle<Mesh>,
+    image: Handle<Image>,
+    camera: Transform,
+}
+
+/// Edge of a thumbnail image, in pixels, and how big the palette shows it.
+const THUMB_SIZE: u32 = 96;
+const THUMB_SHOWN: f32 = 48.0;
+/// Thumbnails rendered at once, and the frames each batch renders for: the
+/// first batch longer, for the material's shaders to compile.
+const THUMB_BATCH: usize = 12;
+const THUMB_FRAMES: u32 = 3;
+const THUMB_WARMUP_FRAMES: u32 = 60;
 
 /// State of the File > New Park window.
 #[derive(Resource, Default)]
@@ -2064,6 +2104,7 @@ fn info_panel(
 }
 
 /// Right-hand list of placeable pieces. Picking one arms the brush.
+#[allow(clippy::too_many_arguments)]
 fn palette_panel(
     mut contexts: EguiContexts,
     editor: Option<Res<Editor>>,
@@ -2072,10 +2113,11 @@ fn palette_panel(
     preview: Res<PreviewState>,
     mut gap_view: ResMut<GapView>,
     prompt: Res<UnsavedPrompt>,
+    thumbs: Res<Thumbnails>,
 ) {
     let Ok(ctx) = contexts.ctx_mut() else { return };
     egui::SidePanel::right("palette")
-        .default_width(240.0)
+        .default_width(280.0)
         .show(ctx, |ui| {
             ui.heading("Pieces");
             let Some(editor) = editor.as_deref() else {
@@ -2110,10 +2152,19 @@ fn palette_panel(
                         continue;
                     }
                     let armed = brush.piece == Some(*id);
-                    if ui
-                        .selectable_label(armed, format!("{name}  (0x{id:02x})"))
-                        .clicked()
-                    {
+                    let text = format!("{name}  (0x{id:02x})");
+                    let button = match thumbs.by_id.get(id) {
+                        Some(&texture) => egui::Button::image_and_text(
+                            egui::Image::new((texture, egui::vec2(THUMB_SHOWN, THUMB_SHOWN))),
+                            text,
+                        ),
+                        None => egui::Button::new(text),
+                    };
+                    let button = button
+                        .selected(armed)
+                        .frame_when_inactive(false)
+                        .min_size(egui::vec2(ui.available_width(), 0.0));
+                    if ui.add(button).clicked() {
                         brush.piece = if armed { None } else { Some(*id) };
                         gap_view.creating = None;
                     }
@@ -2124,6 +2175,124 @@ fn palette_panel(
     let asking = prompt.pending.is_some();
     focus.keyboard = ctx.wants_keyboard_input() || asking;
     focus.pointer = ctx.is_pointer_over_area() || ctx.wants_pointer_input() || asking;
+}
+
+/// Render each palette piece into a small image when a park's meshes are
+/// built, a batch at a time, removing each batch's cameras once it is done.
+#[allow(clippy::too_many_arguments)]
+fn build_thumbnails(
+    mut commands: Commands,
+    mut contexts: EguiContexts,
+    mut thumbs: ResMut<Thumbnails>,
+    render: Option<Res<PieceMeshes>>,
+    editor: Option<Res<Editor>>,
+    meshes: Res<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    let rebuild = render.as_ref().is_some_and(|r| r.is_added());
+    if rebuild || render.is_none() {
+        // A new park, or none: the old thumbnails go.
+        for image in std::mem::take(&mut thumbs.images) {
+            contexts.remove_image(&image);
+        }
+        thumbs.by_id.clear();
+        thumbs.queue.clear();
+        thumbs.frames_left = 0;
+        thumbs.warm = false;
+        thumbs.material = None;
+    }
+    if let (Some(render), Some(editor), true) = (&render, &editor, rebuild) {
+        queue_thumbnails(&mut thumbs, &mut contexts, render, editor, &meshes, &mut materials, &mut images);
+    }
+
+    thumbs.frames_left = thumbs.frames_left.saturating_sub(1);
+    if thumbs.frames_left > 0 {
+        return;
+    }
+    // The batch is done: the next one, if any.
+    if !thumbs.entities.is_empty() {
+        thumbs.warm = true;
+    }
+    for e in std::mem::take(&mut thumbs.entities) {
+        commands.entity(e).despawn();
+    }
+    let Some(material) = thumbs.material.clone() else { return };
+    let count = thumbs.queue.len().min(THUMB_BATCH);
+    let batch: Vec<ThumbnailJob> = thumbs.queue.drain(..count).collect();
+    for (i, job) in batch.into_iter().enumerate() {
+        // Each piece and its camera have a layer of their own.
+        let layer = RenderLayers::layer(i + 1);
+        let piece = commands
+            .spawn((
+                Mesh3d(job.mesh),
+                MeshMaterial3d(material.clone()),
+                Transform::default(),
+                layer.clone(),
+                NotShadowCaster,
+                Pickable::IGNORE,
+            ))
+            .id();
+        let camera = commands
+            .spawn((
+                Camera3d::default(),
+                Camera {
+                    target: RenderTarget::Image(job.image.into()),
+                    // A little lighter than the panel, so dark rails still show.
+                    clear_color: ClearColorConfig::Custom(Color::srgb(0.24, 0.26, 0.30)),
+                    order: -1 - i as isize,
+                    ..default()
+                },
+                Projection::Perspective(PerspectiveProjection { fov: THUMB_FOV, ..default() }),
+                Tonemapping::None,
+                job.camera,
+                layer,
+            ))
+            .id();
+        thumbs.entities.extend([piece, camera]);
+    }
+    if count > 0 {
+        thumbs.frames_left = if thumbs.warm { THUMB_FRAMES } else { THUMB_WARMUP_FRAMES };
+    }
+}
+
+const THUMB_FOV: f32 = std::f32::consts::FRAC_PI_4;
+
+/// An image and a framed view for every palette piece with a mesh.
+fn queue_thumbnails(
+    thumbs: &mut Thumbnails,
+    contexts: &mut EguiContexts,
+    render: &PieceMeshes,
+    editor: &Editor,
+    meshes: &Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) {
+    // Unlit: the meshes carry the game's own shading in their colours.
+    let base = render.textured.as_ref().and_then(|m| materials.get(m)).cloned();
+    thumbs.material = Some(materials.add(StandardMaterial { unlit: true, ..base.unwrap_or_default() }));
+    let (yaw, pitch) = (0.6_f32, 0.55_f32);
+    let toward_eye = Vec3::new(yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos());
+    for (id, _) in &editor.palette {
+        let Some(mesh) = render.by_id.get(&(*id as u16)) else { continue };
+        let Some(aabb) = meshes.get(mesh).and_then(|m| m.compute_aabb()) else { continue };
+        let image = images.add(Image::new_target_texture(
+            THUMB_SIZE,
+            THUMB_SIZE,
+            TextureFormat::Rgba8UnormSrgb,
+        ));
+        // Back off until the piece's bounding sphere fits the view.
+        let centre = Vec3::from(aabb.center);
+        let radius = Vec3::from(aabb.half_extents).length().max(0.01);
+        let eye = centre + toward_eye * radius / (THUMB_FOV * 0.5).sin();
+        thumbs.by_id.insert(*id, contexts.add_image(EguiTextureHandle::Strong(image.clone())));
+        thumbs.images.push(image.clone());
+        thumbs.queue.push(ThumbnailJob {
+            mesh: mesh.clone(),
+            image,
+            camera: Transform::from_translation(eye).looking_at(centre, Vec3::Y),
+        });
+    }
 }
 
 /// Remember the chosen paths for the next run.
