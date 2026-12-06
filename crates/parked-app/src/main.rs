@@ -1,4 +1,6 @@
 //! ParkEd viewer + editor: load a `.prk`, render it, edit pieces, save.
+// A Windows release build is a GUI program: no console window beside the editor.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::collections::HashMap;
 use std::path::PathBuf;

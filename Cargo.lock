@@ -4229,10 +4229,6 @@ name = "parked-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "clap",
- "parked-core",
- "parked-data",
- "parked-prk",
  "tracing",
  "tracing-subscriber",
 ]
