@@ -29,6 +29,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 bevy = "0.17"
 bevy_egui = "0.37"
+rfd = "0.15"
 
 [profile.dev]
 opt-level = 1

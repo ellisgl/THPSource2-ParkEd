@@ -19,3 +19,4 @@ anyhow = { workspace = true }
 clap = { workspace = true }
 bevy = { workspace = true }
 bevy_egui = { workspace = true }
+rfd = { workspace = true }

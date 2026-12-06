@@ -1,5 +1,5 @@
-//! Minimal park viewer: load a `.prk`, piece tables and model bboxes, run the
-//! editor model's `layout`, and render each placement as a coloured cube.
+//! ParkEd viewer: load a `.prk`, piece tables and model geometry, run the
+//! editor model's `layout`, and render each placement.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -25,7 +25,7 @@ const SCENE_SCALE: f32 = 0.01;
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "parked-app",
-    about = "Load a THPS2 .prk, lay it out, and render every piece as a cube."
+    about = "Load a THPS2 .prk, lay it out, and render every placement."
 )]
 struct Cli {
     /// Path to a `.prk` custom park.
@@ -41,7 +41,51 @@ struct Cli {
     data_dir: Option<PathBuf>,
 }
 
-/// Resolved park + placements, or a load error to surface in the UI.
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let paths = Paths {
+        prk: cli.prk,
+        exe: cli.exe,
+        data_dir: cli.data_dir,
+    };
+
+    App::new()
+        .insert_resource(paths)
+        .insert_resource(ClearColor(Color::srgb(0.08, 0.09, 0.12)))
+        .init_resource::<Selection>()
+        .init_resource::<LoadState>()
+        .init_resource::<ReloadFlag>()
+        .add_plugins(DefaultPlugins)
+        .add_plugins(MeshPickingPlugin)
+        .add_plugins(EguiPlugin::default())
+        .add_systems(Startup, (setup_persistent, request_initial_reload))
+        .add_systems(
+            Update,
+            (reload_if_requested, orbit_camera, apply_selection_highlight),
+        )
+        .add_systems(EguiPrimaryContextPass, (menu_bar, info_panel))
+        .run();
+    Ok(())
+}
+
+// --- Resources ---------------------------------------------------------------
+
+#[derive(Resource, Default, Clone)]
+struct Paths {
+    prk: Option<PathBuf>,
+    exe: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+}
+
+impl Paths {
+    fn effective_data_dir(&self) -> Option<PathBuf> {
+        self.data_dir
+            .clone()
+            .or_else(|| self.prk.as_ref().and_then(|p| p.parent().map(PathBuf::from)))
+    }
+}
+
+/// Current park + placements, or a load error message to surface in the UI.
 #[derive(Resource, Default)]
 struct LoadState {
     message: String,
@@ -52,32 +96,108 @@ struct LoadState {
     theme: Option<u32>,
 }
 
-fn try_load(cli: &Cli) -> anyhow::Result<LoadState> {
-    let Some(prk_path) = cli.prk.as_ref() else {
-        return Ok(LoadState {
-            message: "No --prk given; pass --prk, --exe and optionally --data-dir.".into(),
-            ..Default::default()
-        });
+#[derive(Resource, Default)]
+struct ReloadFlag {
+    pending: bool,
+}
+
+#[derive(Resource, Default)]
+struct Selection {
+    current: Option<Entity>,
+    /// (entity, its base material handle) — lets us restore the base material
+    /// when the selection moves off the entity.
+    previous: Option<(Entity, Handle<StandardMaterial>)>,
+    dirty: bool,
+}
+
+#[derive(Resource)]
+struct HighlightMaterial(Handle<StandardMaterial>);
+
+// --- Components --------------------------------------------------------------
+
+#[derive(Component)]
+struct SceneEntity;
+
+#[derive(Component, Clone, Copy, Debug)]
+struct PieceInfo {
+    piece_id: u16,
+    x: u32,
+    z: u32,
+    layer: u32,
+    rotation: u8,
+    is_floor: bool,
+}
+
+#[derive(Component)]
+struct OrbitCamera {
+    focus: Vec3,
+    distance: f32,
+    yaw: f32,
+    pitch: f32,
+}
+
+// --- Startup -----------------------------------------------------------------
+
+fn setup_persistent(mut commands: Commands, mut materials: ResMut<Assets<StandardMaterial>>) {
+    // Camera, lights and the highlight material persist across park reloads —
+    // the camera because egui's renderer needs one on the window, and the
+    // lights because they don't depend on park contents.
+    let orbit = OrbitCamera {
+        focus: Vec3::ZERO,
+        distance: 50.0,
+        yaw: 0.5,
+        pitch: 0.7,
     };
-    let Some(exe_path) = cli.exe.as_ref() else {
-        anyhow::bail!("--exe is required when --prk is given");
-    };
+    let transform = orbit_transform(&orbit);
+    commands.spawn((Camera3d::default(), transform, orbit));
+
+    commands.spawn((
+        DirectionalLight {
+            illuminance: 12_000.0,
+            shadows_enabled: true,
+            ..default()
+        },
+        Transform::from_xyz(20.0, 40.0, 20.0).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+    commands.insert_resource(AmbientLight {
+        color: Color::WHITE,
+        brightness: 180.0,
+        ..default()
+    });
+
+    let highlight = materials.add(StandardMaterial {
+        base_color: Color::srgb(1.0, 0.85, 0.2),
+        emissive: LinearRgba::new(0.6, 0.45, 0.0, 1.0),
+        perceptual_roughness: 0.4,
+        ..default()
+    });
+    commands.insert_resource(HighlightMaterial(highlight));
+}
+
+fn request_initial_reload(paths: Res<Paths>, mut reload: ResMut<ReloadFlag>) {
+    if paths.prk.is_some() && paths.exe.is_some() {
+        reload.pending = true;
+    }
+}
+
+// --- Loading -----------------------------------------------------------------
+
+fn try_load(paths: &Paths) -> anyhow::Result<LoadState> {
+    let prk_path = paths.prk.as_ref().context("no park (.prk) chosen")?;
+    let exe_path = paths.exe.as_ref().context("no THawk2.exe chosen")?;
 
     let park_bytes =
         std::fs::read(prk_path).with_context(|| format!("reading {}", prk_path.display()))?;
     let park = Park::from_bytes(&park_bytes).context("parsing the .prk")?;
     let tables = PieceTables::from_exe(exe_path).context("loading piece tables")?;
 
-    let data_dir = cli
-        .data_dir
-        .clone()
-        .or_else(|| prk_path.parent().map(PathBuf::from))
-        .context("no --data-dir and --prk has no parent directory")?;
+    let data_dir = paths
+        .effective_data_dir()
+        .context("no data folder (and park file has no parent)")?;
     let library_path = data_dir.join(format!("SKED{}.PSX", park.theme + 1));
     let library = PsxLibrary::from_path(&library_path)
         .with_context(|| format!("reading {}", library_path.display()))?;
 
-    // Build the shapes map: piece id (model index) -> PieceShape.
     let mut shapes: HashMap<u8, PieceShape> = HashMap::new();
     for (piece_id, model) in library.models.iter().enumerate() {
         if piece_id > u8::MAX as usize {
@@ -105,9 +225,29 @@ fn try_load(cli: &Cli) -> anyhow::Result<LoadState> {
     })
 }
 
-fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
-    let state = match try_load(&cli) {
+#[allow(clippy::too_many_arguments)]
+fn reload_if_requested(
+    mut commands: Commands,
+    mut reload: ResMut<ReloadFlag>,
+    paths: Res<Paths>,
+    mut state: ResMut<LoadState>,
+    mut selection: ResMut<Selection>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    existing: Query<Entity, With<SceneEntity>>,
+    mut camera: Query<(&mut OrbitCamera, &mut Transform)>,
+) {
+    if !reload.pending {
+        return;
+    }
+    reload.pending = false;
+
+    *selection = Selection::default();
+    for e in &existing {
+        commands.entity(e).despawn();
+    }
+
+    *state = match try_load(&paths) {
         Ok(s) => s,
         Err(e) => LoadState {
             message: format!("load error: {e:#}"),
@@ -115,90 +255,23 @@ fn main() -> anyhow::Result<()> {
         },
     };
 
-    App::new()
-        .insert_resource(state)
-        .insert_resource(ClearColor(Color::srgb(0.08, 0.09, 0.12)))
-        .init_resource::<Selection>()
-        .add_plugins(DefaultPlugins)
-        .add_plugins(MeshPickingPlugin)
-        .add_plugins(EguiPlugin::default())
-        .add_systems(Startup, setup_scene)
-        .add_systems(Update, (orbit_camera, apply_selection_highlight))
-        .add_systems(EguiPrimaryContextPass, info_panel)
-        .run();
-    Ok(())
-}
+    spawn_park_scene(&mut commands, &mut meshes, &mut materials, &state);
 
-/// A placed piece in the scene. Copied from `Placement` so the info panel can
-/// read it without pulling the whole `LoadState`.
-#[derive(Component, Clone, Copy, Debug)]
-struct PieceInfo {
-    piece_id: u16,
-    x: u32,
-    z: u32,
-    layer: u32,
-    rotation: u8,
-    is_floor: bool,
-}
-
-#[derive(Resource, Default)]
-struct Selection {
-    current: Option<Entity>,
-    /// (entity, its base material handle) — lets us restore the base material
-    /// when the selection moves off the entity.
-    previous: Option<(Entity, Handle<StandardMaterial>)>,
-    highlight: Option<Handle<StandardMaterial>>,
-    dirty: bool,
-}
-
-/// Convert game units (y-down) to Bevy world units (y-up).
-fn to_world((x, y, z): (i32, i32, i32)) -> Vec3 {
-    Vec3::new(x as f32 * SCENE_SCALE, -(y as f32) * SCENE_SCALE, z as f32 * SCENE_SCALE)
-}
-
-/// Build a Bevy mesh from a PSX model. Vertices are moved from game units
-/// (y-down) to world units (y-up); triangle winding is reversed to
-/// compensate for the axis flip. Normals are computed per face (flat).
-fn build_piece_mesh(model: &PsxModel) -> Mesh {
-    let positions: Vec<[f32; 3]> = model
-        .vertices
-        .iter()
-        .map(|v| {
-            [
-                v[0] as f32 * SCENE_SCALE,
-                -(v[1] as f32) * SCENE_SCALE,
-                v[2] as f32 * SCENE_SCALE,
-            ]
-        })
-        .collect();
-    // Flat normals require per-triangle vertex copies — duplicate on-the-fly
-    // with reversed winding to keep front-faces visible after the y flip.
-    let mut flat_positions: Vec<[f32; 3]> = Vec::with_capacity(model.triangles.len() * 3);
-    for tri in &model.triangles {
-        flat_positions.push(positions[tri[0] as usize]);
-        flat_positions.push(positions[tri[2] as usize]);
-        flat_positions.push(positions[tri[1] as usize]);
+    // Reframe the persistent camera on the new park.
+    if let Ok((mut orbit, mut transform)) = camera.single_mut() {
+        if let Some((focus, span)) = placement_bounds(&state.placements) {
+            orbit.focus = focus;
+            orbit.distance = span * 1.3;
+            *transform = orbit_transform(&orbit);
+        }
     }
-    let uvs: Vec<[f32; 2]> = vec![[0.0, 0.0]; flat_positions.len()];
-    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
-        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, flat_positions)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
-        .with_computed_flat_normals()
 }
 
-#[derive(Component)]
-struct OrbitCamera {
-    focus: Vec3,
-    distance: f32,
-    yaw: f32,
-    pitch: f32,
-}
-
-fn setup_scene(
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    state: Res<LoadState>,
+fn spawn_park_scene(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    state: &LoadState,
 ) {
     let cube = meshes.add(Cuboid::new(
         CELL_SIZE as f32 * SCENE_SCALE * 0.95,
@@ -206,7 +279,6 @@ fn setup_scene(
         CELL_SIZE as f32 * SCENE_SCALE * 0.95,
     ));
 
-    // Pre-build mesh handles per piece id.
     let mut piece_meshes: HashMap<u16, Handle<Mesh>> = HashMap::new();
     if let Some(library) = &state.library {
         for (piece_id, model) in library.models.iter().enumerate() {
@@ -221,20 +293,12 @@ fn setup_scene(
         }
     }
 
-    // Per-piece colour palette; floor pieces share a neutral material.
     let mut palette: HashMap<u16, Handle<StandardMaterial>> = HashMap::new();
     let floor_mat = materials.add(StandardMaterial {
         base_color: Color::srgb(0.45, 0.45, 0.48),
         perceptual_roughness: 0.9,
         ..default()
     });
-    let highlight_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(1.0, 0.85, 0.2),
-        emissive: LinearRgba::new(0.6, 0.45, 0.0, 1.0),
-        perceptual_roughness: 0.4,
-        ..default()
-    });
-    commands.insert_resource(HighlightMaterial(highlight_mat.clone()));
 
     for p in &state.placements {
         let material = if p.is_floor {
@@ -270,43 +334,44 @@ fn setup_scene(
                     is_floor: p.is_floor,
                 },
                 Pickable::default(),
+                SceneEntity,
             ))
             .observe(on_pick);
     }
 
-    // Light.
-    commands.spawn((
-        DirectionalLight {
-            illuminance: 12_000.0,
-            shadows_enabled: true,
-            ..default()
-        },
-        Transform::from_xyz(20.0, 40.0, 20.0).looking_at(Vec3::ZERO, Vec3::Y),
-    ));
-    commands.insert_resource(AmbientLight {
-        color: Color::WHITE,
-        brightness: 180.0,
-        ..default()
-    });
-
-    // Camera framed on the actual placement bounds.
-    let (focus, span) = placement_bounds(&state.placements).unwrap_or_else(|| {
-        let (w, d) = state.park_size.unwrap_or((16, 16));
-        let span = (w.max(d) as f32) * CELL_SIZE as f32 * SCENE_SCALE;
-        (Vec3::ZERO, span.max(1.0))
-    });
-    let orbit = OrbitCamera {
-        focus,
-        distance: span * 1.3,
-        yaw: 0.5,
-        pitch: 0.7,
-    };
-    let transform = orbit_transform(&orbit);
-    commands.spawn((Camera3d::default(), transform, orbit));
 }
 
-/// `(centre, longest-axis extent)` of every Placement in world units.
-/// Returns `None` if there are no placements.
+// --- Geometry helpers --------------------------------------------------------
+
+fn to_world((x, y, z): (i32, i32, i32)) -> Vec3 {
+    Vec3::new(x as f32 * SCENE_SCALE, -(y as f32) * SCENE_SCALE, z as f32 * SCENE_SCALE)
+}
+
+fn build_piece_mesh(model: &PsxModel) -> Mesh {
+    let positions: Vec<[f32; 3]> = model
+        .vertices
+        .iter()
+        .map(|v| {
+            [
+                v[0] as f32 * SCENE_SCALE,
+                -(v[1] as f32) * SCENE_SCALE,
+                v[2] as f32 * SCENE_SCALE,
+            ]
+        })
+        .collect();
+    let mut flat_positions: Vec<[f32; 3]> = Vec::with_capacity(model.triangles.len() * 3);
+    for tri in &model.triangles {
+        flat_positions.push(positions[tri[0] as usize]);
+        flat_positions.push(positions[tri[2] as usize]);
+        flat_positions.push(positions[tri[1] as usize]);
+    }
+    let uvs: Vec<[f32; 2]> = vec![[0.0, 0.0]; flat_positions.len()];
+    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, flat_positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+        .with_computed_flat_normals()
+}
+
 fn placement_bounds(placements: &[Placement]) -> Option<(Vec3, f32)> {
     let mut iter = placements.iter();
     let first = to_world(iter.next()?.position);
@@ -332,6 +397,8 @@ fn orbit_transform(c: &OrbitCamera) -> Transform {
     Transform::from_translation(eye).looking_at(c.focus, Vec3::Y)
 }
 
+// --- Systems -----------------------------------------------------------------
+
 fn orbit_camera(
     buttons: Res<ButtonInput<MouseButton>>,
     mut motion: MessageReader<MouseMotion>,
@@ -345,24 +412,20 @@ fn orbit_camera(
     if buttons.pressed(MouseButton::Right) || buttons.pressed(MouseButton::Middle) {
         for ev in motion.read() {
             orbit.yaw -= ev.delta.x * 0.005;
-            orbit.pitch =
-                (orbit.pitch + ev.delta.y * 0.005).clamp(-1.4, 1.4);
+            orbit.pitch = (orbit.pitch + ev.delta.y * 0.005).clamp(-1.4, 1.4);
             changed = true;
         }
     } else {
         motion.clear();
     }
     for ev in wheel.read() {
-        orbit.distance = (orbit.distance * (1.0 - ev.y * 0.1)).clamp(1.0, 500.0);
+        orbit.distance = (orbit.distance * (1.0 - ev.y * 0.1)).clamp(1.0, 2_000.0);
         changed = true;
     }
     if changed {
         *transform = orbit_transform(&orbit);
     }
 }
-
-#[derive(Resource)]
-struct HighlightMaterial(Handle<StandardMaterial>);
 
 fn on_pick(event: On<Pointer<Click>>, mut selection: ResMut<Selection>) {
     selection.current = Some(event.event().entity);
@@ -378,15 +441,12 @@ fn apply_selection_highlight(
         return;
     }
     selection.dirty = false;
-    selection.highlight = Some(highlight.0.clone());
 
-    // Restore the previous entity's base material.
     if let Some((prev_entity, prev_handle)) = selection.previous.take() {
         if let Ok(mut mat) = q.get_mut(prev_entity) {
             mat.0 = prev_handle;
         }
     }
-    // Swap the new entity's material for the highlight, keeping the original.
     if let Some(entity) = selection.current {
         if let Ok(mut mat) = q.get_mut(entity) {
             let original = mat.0.clone();
@@ -396,9 +456,59 @@ fn apply_selection_highlight(
     }
 }
 
+// --- UI ----------------------------------------------------------------------
+
+fn menu_bar(
+    mut contexts: EguiContexts,
+    mut paths: ResMut<Paths>,
+    mut reload: ResMut<ReloadFlag>,
+) {
+    let Ok(ctx) = contexts.ctx_mut() else { return };
+    egui::TopBottomPanel::top("menu").show(ctx, |ui| {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                if ui.button("Open Park (.prk)...").clicked() {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .add_filter("THPS2 Custom Park", &["prk", "PRK"])
+                        .pick_file()
+                    {
+                        paths.prk = Some(p);
+                        reload.pending = true;
+                    }
+                    ui.close();
+                }
+                if ui.button("Set THawk2.exe...").clicked() {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .add_filter("Executable", &["exe", "EXE"])
+                        .pick_file()
+                    {
+                        paths.exe = Some(p);
+                        reload.pending = true;
+                    }
+                    ui.close();
+                }
+                if ui.button("Set Data Folder...").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                        paths.data_dir = Some(p);
+                        reload.pending = true;
+                    }
+                    ui.close();
+                }
+                ui.separator();
+                let can_reload = paths.prk.is_some() && paths.exe.is_some();
+                if ui.add_enabled(can_reload, egui::Button::new("Reload")).clicked() {
+                    reload.pending = true;
+                    ui.close();
+                }
+            });
+        });
+    });
+}
+
 fn info_panel(
     mut contexts: EguiContexts,
     state: Res<LoadState>,
+    paths: Res<Paths>,
     selection: Res<Selection>,
     q: Query<&PieceInfo>,
 ) {
@@ -410,6 +520,9 @@ fn info_panel(
             ui.separator();
             if let Some(name) = &state.park_name {
                 ui.label(format!("Park: {name}"));
+            } else {
+                ui.label("No park loaded.");
+                ui.label("Use File → Open Park to start.");
             }
             if let Some(theme) = state.theme {
                 let n = parked_prk::THEME_NAMES
@@ -423,6 +536,24 @@ fn info_panel(
             }
             ui.separator();
             ui.label(&state.message);
+            ui.separator();
+            ui.collapsing("Paths", |ui| {
+                ui.label(format!(
+                    "Park: {}",
+                    paths.prk.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "—".into())
+                ));
+                ui.label(format!(
+                    "Exe:  {}",
+                    paths.exe.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "—".into())
+                ));
+                ui.label(format!(
+                    "Data: {}",
+                    paths
+                        .effective_data_dir()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "—".into())
+                ));
+            });
             ui.separator();
             ui.label("Left-click: select\nRight-drag: orbit\nScroll: zoom");
             ui.separator();
