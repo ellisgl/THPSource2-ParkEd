@@ -9,10 +9,12 @@ use thiserror::Error;
 pub mod pe;
 pub mod pieces;
 pub mod psx;
+pub mod texlib;
 
 pub use pe::PeImage;
 pub use pieces::{PieceRecord, PieceTables, EXE_LISTED_PIECES, EXE_PIECE_RECORDS, EXE_RECORD_BYTES};
 pub use psx::{read_psx_model_bboxes, Bbox};
+pub use texlib::{PsxTexture, TextureLibrary};
 
 #[derive(Debug, Error)]
 pub enum DataError {

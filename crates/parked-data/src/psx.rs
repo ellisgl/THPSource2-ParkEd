@@ -19,6 +19,7 @@ const FACEFLAGS_TEXTURED_BAD: u16 = 0x0002;
 const FACEFLAGS_TEXTURED_ANY: u16 = FACEFLAGS_TEXTURED | FACEFLAGS_TEXTURED_BAD;
 const FACEFLAGS_TRIANGLE: u16 = 0x0010;
 const FACEFLAGS_INVISIBLE: u16 = 0x0080;
+const FACEFLAGS_GOURAUD: u16 = 0x0800;
 
 /// Model bounding box in game units: `(xmax, xmin, ymax, ymin, zmax, zmin)`.
 pub type Bbox = [i16; 6];
@@ -33,11 +34,75 @@ pub struct PsxModel {
     pub bbox: Bbox,
     pub vertices: Vec<[i16; 3]>,
     pub triangles: Vec<[u32; 3]>,
+    /// The visible faces, with their texturing and shading.
+    pub faces: Vec<PsxFace>,
+}
+
+/// One visible face, triangulated the same way as [`PsxModel::triangles`].
+#[derive(Debug, Clone)]
+pub struct PsxFace {
+    /// Triangles as corner numbers (0..4) of the face.
+    pub triangles: Vec<[usize; 3]>,
+    /// Vertex index of each corner (the fourth is unused on a triangle face).
+    pub vertices: [u32; 4],
+    /// Texture of the face: an index into [`PsxLibrary::texture_names`], and
+    /// each corner's texel coordinates. `None` for an untextured face.
+    pub texture: Option<(u32, [[u8; 2]; 4])>,
+    /// Each corner's colour, RGB, where 128 leaves the texture unchanged.
+    pub colors: [[u8; 3]; 4],
 }
 
 #[derive(Debug, Clone)]
 pub struct PsxLibrary {
     pub models: Vec<PsxModel>,
+    /// Name checksums of the textures the faces use; a face's texture index
+    /// picks one. Look the checksum up in a [`crate::texlib::TextureLibrary`].
+    pub texture_names: Vec<u32>,
+}
+
+/// What follows the tagged chunks of a PSX file.
+pub(crate) struct PsxTail {
+    /// RGBA entries of the `RGBs` chunk (Gouraud face colours), if any.
+    pub palette: Vec<[u8; 4]>,
+    pub texture_names: Vec<u32>,
+    /// Offset just after the texture names.
+    pub end: usize,
+}
+
+/// Walk the tagged chunks at `ptr_meta`, skip the mesh names and read the
+/// texture-name list. Shared by model and texture-library files.
+pub(crate) fn read_tail(data: &[u8]) -> Result<PsxTail, DataError> {
+    if data.len() < 12 || data[..4] != PSX_MAGIC {
+        return Err(DataError::NotPsx);
+    }
+    let ptr_meta = u32_at(data, 4)? as usize;
+    let obj_count = u32_at(data, 8)? as usize;
+    let mesh_count = u32_at(data, 12 + obj_count * OBJECT_STRIDE)? as usize;
+
+    let mut palette = Vec::new();
+    let mut cursor = ptr_meta;
+    for _ in 0..=16 {
+        let magic = data.get(cursor..cursor + 4).ok_or(DataError::PsxTruncated)?;
+        if magic == [0xff; 4] {
+            cursor += 4;
+            break;
+        }
+        let len = u32_at(data, cursor + 4)? as usize;
+        let body = data.get(cursor + 8..cursor + 8 + len).ok_or(DataError::PsxTruncated)?;
+        if magic == b"RGBs" {
+            palette = body.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
+        }
+        cursor += 8 + len;
+    }
+    cursor += 4 * mesh_count;
+    let tex_count = u32_at(data, cursor)? as usize;
+    cursor += 4;
+    let mut texture_names = Vec::with_capacity(tex_count);
+    for i in 0..tex_count {
+        texture_names.push(u32_at(data, cursor + 4 * i)?);
+    }
+    cursor += 4 * tex_count;
+    Ok(PsxTail { palette, texture_names, end: cursor })
 }
 
 fn u16_at(data: &[u8], off: usize) -> Result<u16, DataError> {
@@ -93,12 +158,16 @@ impl PsxLibrary {
         let obj_count = u32_at(data, 8)? as usize;
         let table_off = 12 + obj_count * OBJECT_STRIDE;
         let mdl_count = u32_at(data, table_off)? as usize;
+        // Older or hand-made files may lack the tail; textures are optional.
+        let tail = read_tail(data).ok();
+        let palette = tail.as_ref().map(|t| t.palette.as_slice()).unwrap_or(&[]);
         let mut models = Vec::with_capacity(mdl_count);
         for i in 0..mdl_count {
             let ptr = u32_at(data, table_off + 4 + 4 * i)? as usize;
-            models.push(parse_model(data, ptr)?);
+            models.push(parse_model(data, ptr, palette)?);
         }
-        Ok(Self { models })
+        let texture_names = tail.map(|t| t.texture_names).unwrap_or_default();
+        Ok(Self { models, texture_names })
     }
 
     pub fn from_path(path: impl AsRef<std::path::Path>) -> Result<Self, DataError> {
@@ -106,7 +175,7 @@ impl PsxLibrary {
     }
 }
 
-fn parse_model(data: &[u8], ptr: usize) -> Result<PsxModel, DataError> {
+fn parse_model(data: &[u8], ptr: usize, palette: &[[u8; 4]]) -> Result<PsxModel, DataError> {
     if data.len() < ptr + MESH_HEADER_SIZE {
         return Err(DataError::PsxTruncated);
     }
@@ -129,6 +198,7 @@ fn parse_model(data: &[u8], ptr: usize) -> Result<PsxModel, DataError> {
     }
 
     let mut triangles = Vec::new();
+    let mut faces = Vec::new();
     let mut cursor = faces_off;
     for _ in 0..face_count {
         if data.len() < cursor + 4 {
@@ -145,10 +215,29 @@ fn parse_model(data: &[u8], ptr: usize) -> Result<PsxModel, DataError> {
         let v2 = *data.get(cursor + 6).ok_or(DataError::PsxTruncated)? as usize;
         let v3 = *data.get(cursor + 7).ok_or(DataError::PsxTruncated)? as usize;
         let mut used = 16; // header 4 + indices 4 + shade 4 + plane 2 + flags 2
+        let shade = data.get(cursor + 8..cursor + 12).ok_or(DataError::PsxTruncated)?;
 
+        let mut texture = None;
         if face_flags & FACEFLAGS_TEXTURED_ANY != 0 {
             used += 4 + 8; // tex_index u32 + 4 pairs of u8 uvs
+            let tex_index = u32_at(data, cursor + 16)?;
+            let uv = data.get(cursor + 20..cursor + 28).ok_or(DataError::PsxTruncated)?;
+            texture = Some((
+                tex_index,
+                [[uv[0], uv[1]], [uv[2], uv[3]], [uv[4], uv[5]], [uv[6], uv[7]]],
+            ));
         }
+
+        // Gouraud faces pick a palette colour per corner; flat faces carry
+        // one RGB colour in the shade bytes.
+        let colors: [[u8; 3]; 4] = if face_flags & FACEFLAGS_GOURAUD != 0 && !palette.is_empty() {
+            std::array::from_fn(|c| {
+                let p = palette.get(shade[c] as usize).copied().unwrap_or([128, 128, 128, 0]);
+                [p[0], p[1], p[2]]
+            })
+        } else {
+            [[shade[0], shade[1], shade[2]]; 4]
+        };
 
         let visible = face_flags & FACEFLAGS_INVISIBLE == 0;
         let is_quad = face_flags & FACEFLAGS_TRIANGLE == 0;
@@ -161,12 +250,13 @@ fn parse_model(data: &[u8], ptr: usize) -> Result<PsxModel, DataError> {
             // Match the Python's winding: quad corners (2, 3, 1, 0), triangle
             // corners (2, 1, 0). As a polygon the quad becomes two triangles
             // (2, 3, 1) and (2, 1, 0).
-            if is_quad {
-                triangles.push([v2 as u32, v3 as u32, v1 as u32]);
-                triangles.push([v2 as u32, v1 as u32, v0 as u32]);
-            } else {
-                triangles.push([v2 as u32, v1 as u32, v0 as u32]);
+            let corners: Vec<[usize; 3]> =
+                if is_quad { vec![[2, 3, 1], [2, 1, 0]] } else { vec![[2, 1, 0]] };
+            let vertices = [v0 as u32, v1 as u32, v2 as u32, v3 as u32];
+            for t in &corners {
+                triangles.push([vertices[t[0]], vertices[t[1]], vertices[t[2]]]);
             }
+            faces.push(PsxFace { triangles: corners, vertices, texture, colors });
         }
 
         // Advance by the stored face length; if the file reports less than
@@ -183,7 +273,7 @@ fn parse_model(data: &[u8], ptr: usize) -> Result<PsxModel, DataError> {
     // the normals themselves yet.
     let _ = plane_count;
 
-    Ok(PsxModel { bbox, vertices, triangles })
+    Ok(PsxModel { bbox, vertices, triangles, faces })
 }
 
 #[cfg(test)]

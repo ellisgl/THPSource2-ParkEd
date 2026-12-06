@@ -5,6 +5,9 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use bevy::asset::RenderAssetUsages;
+use bevy::image::ImageSampler;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use bevy::render::view::screenshot::{save_to_disk, Screenshot};
 use bevy::input::keyboard::KeyCode;
 use bevy::input::mouse::{MouseMotion, MouseWheel};
 use bevy::mesh::PrimitiveTopology;
@@ -21,7 +24,7 @@ use parked_core::{
     FILL_2X1_IDS, FILL_2X2_IDS, FILL_IDS, KIND_SOLID,
 };
 use parked_data::psx::{PsxLibrary, PsxModel};
-use parked_data::PieceTables;
+use parked_data::{PieceTables, TextureLibrary};
 use parked_prk::{Park, CELL_SIZE, LAYER_HEIGHT, NUM_LAYERS};
 
 /// One game-unit maps to `SCENE_SCALE` world units.
@@ -61,6 +64,7 @@ fn main() -> anyhow::Result<()> {
         .init_resource::<Brush>()
         .init_resource::<UiFocus>()
         .init_resource::<PreviewState>()
+        .init_resource::<ViewMode>()
         .add_plugins(DefaultPlugins)
         .add_plugins(MeshPickingPlugin)
         .add_plugins(EguiPlugin::default())
@@ -74,6 +78,7 @@ fn main() -> anyhow::Result<()> {
                 apply_selection_highlight,
                 save_paths_on_change,
                 update_placement_preview,
+                dev_screenshot,
             ),
         )
         .add_systems(EguiPrimaryContextPass, (menu_bar, info_panel, palette_panel).chain())
@@ -160,6 +165,10 @@ struct Editor {
     tables: PieceTables,
     shapes: HashMap<u8, PieceShape>,
     library: PsxLibrary,
+    /// The theme's `SKED<n>_L.PSX` textures; `None` if it could not be read.
+    textures: Option<TextureLibrary>,
+    /// Why there are no textures, for the info panel.
+    texture_note: Option<String>,
     pieces: Vec<ParkPiece>,
     dirty: bool,
     source: PathBuf,
@@ -223,10 +232,25 @@ struct Brush {
 }
 
 /// The current scene's piece meshes, by piece id, for the placement preview.
-#[derive(Resource)]
+/// Built once per loaded park and reused by every rebuild.
+#[derive(Resource, Clone)]
 struct PieceMeshes {
     by_id: HashMap<u16, Handle<Mesh>>,
     cube: Handle<Mesh>,
+    /// One material over the theme's texture atlas; `None` without textures.
+    textured: Option<Handle<StandardMaterial>>,
+}
+
+/// How the park is drawn.
+#[derive(Resource)]
+struct ViewMode {
+    textured: bool,
+}
+
+impl Default for ViewMode {
+    fn default() -> Self {
+        Self { textured: true }
+    }
 }
 
 /// The see-through piece that shows where a click would place the brush.
@@ -393,6 +417,12 @@ fn load_editor_from_disk(paths: &Paths) -> anyhow::Result<Editor> {
     let library = PsxLibrary::from_path(&library_path)
         .with_context(|| format!("reading {}", library_path.display()))?;
 
+    let texlib_path = data_dir.join(format!("SKED{}_L.PSX", park.theme + 1));
+    let (textures, texture_note) = match TextureLibrary::from_path(&texlib_path) {
+        Ok(t) => (Some(t), None),
+        Err(e) => (None, Some(format!("no textures ({}: {e})", texlib_path.display()))),
+    };
+
     let mut shapes: HashMap<u8, PieceShape> = HashMap::new();
     for (piece_id, model) in library.models.iter().enumerate() {
         if piece_id > u8::MAX as usize {
@@ -410,6 +440,8 @@ fn load_editor_from_disk(paths: &Paths) -> anyhow::Result<Editor> {
         tables,
         shapes,
         library,
+        textures,
+        texture_note,
         pieces,
         dirty: false,
         source: prk_path.clone(),
@@ -501,6 +533,8 @@ fn handle_reload(
     mut selection: ResMut<Selection>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    (piece_meshes, view): (Option<Res<PieceMeshes>>, Res<ViewMode>),
     existing: Query<Entity, With<SceneEntity>>,
     mut camera: Query<(&mut OrbitCamera, &mut Transform)>,
     mut editor: Option<ResMut<Editor>>,
@@ -511,6 +545,8 @@ fn handle_reload(
         ReloadRequest::FromDisk => match load_editor_from_disk(&paths) {
             Ok(new_editor) => {
                 commands.insert_resource(new_editor);
+                // The new park may have another theme: rebuild the meshes.
+                commands.remove_resource::<PieceMeshes>();
                 // The editor won't appear in this frame's queries yet, so defer
                 // the actual render to next frame by requesting FromEditor.
                 *reload = ReloadRequest::FromEditor;
@@ -522,6 +558,7 @@ fn handle_reload(
                     commands.entity(e).despawn();
                 }
                 commands.remove_resource::<Editor>();
+                commands.remove_resource::<PieceMeshes>();
             }
         },
         ReloadRequest::FromEditor => {
@@ -567,11 +604,19 @@ fn handle_reload(
                 build_errors.len(),
             );
 
+            let render = match piece_meshes.as_deref() {
+                Some(r) => r.clone(),
+                None => {
+                    let r = build_render_assets(editor, &mut meshes, &mut materials, &mut images);
+                    commands.insert_resource(r.clone());
+                    r
+                }
+            };
             let reselect = spawn_park_scene(
                 &mut commands,
-                &mut meshes,
                 &mut materials,
-                &editor.library,
+                &render,
+                view.textured,
                 &editor.pieces,
                 &placements,
                 sticky,
@@ -601,31 +646,14 @@ fn handle_reload(
 /// `sticky`), if found.
 fn spawn_park_scene(
     commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
-    library: &PsxLibrary,
+    render: &PieceMeshes,
+    textured: bool,
     editor_pieces: &[ParkPiece],
     placements: &[Placement],
     sticky: Option<PieceKey>,
 ) -> Option<Entity> {
-    let cube = meshes.add(Cuboid::new(
-        CELL_SIZE as f32 * SCENE_SCALE * 0.95,
-        LAYER_HEIGHT as f32 * SCENE_SCALE * 0.95,
-        CELL_SIZE as f32 * SCENE_SCALE * 0.95,
-    ));
-
-    let mut piece_meshes: HashMap<u16, Handle<Mesh>> = HashMap::new();
-    for (piece_id, model) in library.models.iter().enumerate() {
-        if piece_id > u16::MAX as usize {
-            break;
-        }
-        if model.triangles.is_empty() {
-            continue;
-        }
-        piece_meshes.insert(piece_id as u16, meshes.add(build_piece_mesh(model)));
-    }
-
-    commands.insert_resource(PieceMeshes { by_id: piece_meshes.clone(), cube: cube.clone() });
+    let textured_mat = if textured { render.textured.clone() } else { None };
 
     // Build a fast lookup from (piece_id, x, z, layer, rot) to the editor
     // piece index. The scene's non-floor placements come from exactly those
@@ -653,7 +681,9 @@ fn spawn_park_scene(
                 .get(&(p.piece_id as u8, p.x as i32, p.z as i32, p.layer as i32))
                 .copied()
         };
-        let material = if p.is_floor {
+        let material = if let Some(m) = &textured_mat {
+            m.clone()
+        } else if p.is_floor {
             floor_mat.clone()
         } else {
             palette
@@ -668,7 +698,8 @@ fn spawn_park_scene(
                 })
                 .clone()
         };
-        let mesh_handle = piece_meshes.get(&p.piece_id).cloned().unwrap_or_else(|| cube.clone());
+        let mesh_handle =
+            render.by_id.get(&p.piece_id).cloned().unwrap_or_else(|| render.cube.clone());
 
         let pos = to_world(p.position);
         let entity = commands
@@ -710,28 +741,207 @@ fn to_world((x, y, z): (i32, i32, i32)) -> Vec3 {
     Vec3::new(x as f32 * SCENE_SCALE, -(y as f32) * SCENE_SCALE, z as f32 * SCENE_SCALE)
 }
 
-fn build_piece_mesh(model: &PsxModel) -> Mesh {
-    let positions: Vec<[f32; 3]> = model
-        .vertices
-        .iter()
-        .map(|v| {
-            [
-                v[0] as f32 * SCENE_SCALE,
-                -(v[1] as f32) * SCENE_SCALE,
-                v[2] as f32 * SCENE_SCALE,
-            ]
-        })
-        .collect();
-    let mut flat_positions: Vec<[f32; 3]> = Vec::with_capacity(model.triangles.len() * 3);
-    for tri in &model.triangles {
-        flat_positions.push(positions[tri[0] as usize]);
-        flat_positions.push(positions[tri[2] as usize]);
-        flat_positions.push(positions[tri[1] as usize]);
+/// Where each texture sits in the atlas, in pixels: `(x, y, w, h)`.
+struct Atlas {
+    image: Image,
+    rects: Vec<(u32, u32, u32, u32)>,
+    size: (u32, u32),
+}
+
+/// Width of the atlas, and the gutter of repeated edge pixels round each
+/// texture so filtering never reaches a neighbour.
+const ATLAS_WIDTH: u32 = 2048;
+const ATLAS_GUTTER: u32 = 2;
+/// A plain white block at the atlas origin for untextured faces.
+const ATLAS_WHITE: u32 = 4;
+
+/// Pack every texture of the library into one image, in shelves.
+///
+/// Faces may run their texel coordinates past the texture (up to 255): the
+/// PlayStation wraps them, repeating the texture. `extents[i]` is how far the
+/// faces reach into texture `i`, and the atlas holds that many repeats, so
+/// the coordinates can be used as they are. A rect is `(x, y, w, h)` of the
+/// first repeat.
+fn build_atlas(textures: &TextureLibrary, extents: &[(u32, u32)]) -> Atlas {
+    let list = textures.textures();
+    // Size of each texture's slot: whole repeats covering its extent.
+    let slot = |i: usize| {
+        let (w, h) = (list[i].width.max(1) as u32, list[i].height.max(1) as u32);
+        let (eu, ev) = extents.get(i).copied().unwrap_or((0, 0));
+        (w * eu.div_ceil(w).max(1), h * ev.div_ceil(h).max(1))
+    };
+    let mut order: Vec<usize> = (0..list.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(slot(i).1));
+
+    let g = ATLAS_GUTTER;
+    let mut rects = vec![(0, 0, 0, 0); list.len()];
+    let mut slots = vec![(0, 0); list.len()];
+    let (mut x, mut y, mut shelf) = (ATLAS_WHITE + 2 * g, 0u32, ATLAS_WHITE + 2 * g);
+    for &i in &order {
+        let (w, h) = slot(i);
+        slots[i] = (w, h);
+        if x + w + 2 * g > ATLAS_WIDTH {
+            x = 0;
+            y += shelf;
+            shelf = 0;
+        }
+        rects[i] = (x + g, y + g, list[i].width as u32, list[i].height as u32);
+        x += w + 2 * g;
+        shelf = shelf.max(h + 2 * g);
     }
-    let uvs: Vec<[f32; 2]> = vec![[0.0, 0.0]; flat_positions.len()];
+    let height = (y + shelf).next_power_of_two();
+
+    let mut data = vec![0u8; (ATLAS_WIDTH * height * 4) as usize];
+    let mut put = |px: u32, py: u32, rgba: &[u8]| {
+        let o = ((py * ATLAS_WIDTH + px) * 4) as usize;
+        data[o..o + 4].copy_from_slice(rgba);
+    };
+    for py in 0..ATLAS_WHITE {
+        for px in 0..ATLAS_WHITE {
+            put(px, py, &[255, 255, 255, 255]);
+        }
+    }
+    for (i, t) in list.iter().enumerate() {
+        let (rx, ry, w, h) = rects[i];
+        let (sw, sh) = slots[i];
+        if w == 0 || h == 0 {
+            continue;
+        }
+        // Fill the repeats and the gutter round them; the gutter repeats the
+        // slot's edge pixels.
+        for gy in 0..sh + 2 * g {
+            for gx in 0..sw + 2 * g {
+                let px = (gx as i32 - g as i32).clamp(0, sw as i32 - 1) as u32;
+                let py = (gy as i32 - g as i32).clamp(0, sh as i32 - 1) as u32;
+                let o = (((py % h) * w + (px % w)) * 4) as usize;
+                put(rx - g + gx, ry - g + gy, &t.rgba[o..o + 4]);
+            }
+        }
+    }
+
+    let mut image = Image::new(
+        Extent3d { width: ATLAS_WIDTH, height, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    );
+    // Crisp texels, like the original.
+    image.sampler = ImageSampler::nearest();
+    Atlas { image, rects, size: (ATLAS_WIDTH, height) }
+}
+
+/// Meshes for every model of the theme, plus the atlas material when the
+/// theme's textures loaded.
+fn build_render_assets(
+    editor: &Editor,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> PieceMeshes {
+    let cube = meshes.add(Cuboid::new(
+        CELL_SIZE as f32 * SCENE_SCALE * 0.95,
+        LAYER_HEIGHT as f32 * SCENE_SCALE * 0.95,
+        CELL_SIZE as f32 * SCENE_SCALE * 0.95,
+    ));
+    let atlas = editor.textures.as_ref().map(|textures| {
+        // How far the faces reach into each texture.
+        let mut extents = vec![(0u32, 0u32); textures.textures().len()];
+        for model in &editor.library.models {
+            for face in &model.faces {
+                let Some((tex_index, uv)) = face.texture else { continue };
+                let Some(&name) = editor.library.texture_names.get(tex_index as usize) else {
+                    continue;
+                };
+                let Some(i) = textures.index_of(name) else { continue };
+                let corners = if face.triangles.len() == 2 { 4 } else { 3 };
+                for c in &uv[..corners] {
+                    extents[i].0 = extents[i].0.max(c[0] as u32 + 1);
+                    extents[i].1 = extents[i].1.max(c[1] as u32 + 1);
+                }
+            }
+        }
+        build_atlas(textures, &extents)
+    });
+
+    let mut by_id = HashMap::new();
+    for (piece_id, model) in editor.library.models.iter().enumerate() {
+        if piece_id > u16::MAX as usize {
+            break;
+        }
+        if model.faces.is_empty() {
+            continue;
+        }
+        let mesh = build_piece_mesh(model, &editor.library, editor.textures.as_ref(), atlas.as_ref());
+        by_id.insert(piece_id as u16, meshes.add(mesh));
+    }
+
+    let textured = atlas.map(|atlas| {
+        materials.add(StandardMaterial {
+            base_color_texture: Some(images.add(atlas.image)),
+            // See-through texels (magenta in the game) are cut out.
+            alpha_mode: AlphaMode::Mask(0.5),
+            perceptual_roughness: 0.9,
+            reflectance: 0.1,
+            ..default()
+        })
+    });
+    PieceMeshes { by_id, cube, textured }
+}
+
+/// One model as a mesh with atlas UVs and the game's per-corner shading.
+fn build_piece_mesh(
+    model: &PsxModel,
+    library: &PsxLibrary,
+    textures: Option<&TextureLibrary>,
+    atlas: Option<&Atlas>,
+) -> Mesh {
+    let position = |i: u32| {
+        let v = model.vertices[i as usize];
+        [
+            v[0] as f32 * SCENE_SCALE,
+            -(v[1] as f32) * SCENE_SCALE,
+            v[2] as f32 * SCENE_SCALE,
+        ]
+    };
+    // The game multiplies texels by colour/128 in gamma space; in linear
+    // space that is roughly (colour/128)^2.2.
+    let shade = |c: [u8; 3]| {
+        let f = |v: u8| (v as f32 / 128.0).min(2.0).powf(2.2);
+        [f(c[0]), f(c[1]), f(c[2]), 1.0]
+    };
+    let white_uv = [0.5 * ATLAS_WHITE as f32, 0.5 * ATLAS_WHITE as f32];
+
+    let mut positions = Vec::new();
+    let mut uvs = Vec::new();
+    let mut colours = Vec::new();
+    for face in &model.faces {
+        // Which atlas rectangle, if any, this face samples.
+        let rect = face.texture.and_then(|(tex_index, _)| {
+            let name = *library.texture_names.get(tex_index as usize)?;
+            let index = textures?.index_of(name)?;
+            Some(atlas?.rects[index])
+        });
+        for tri in &face.triangles {
+            // Winding as in the old mesh: the triangle's corners reversed.
+            for &c in [tri[0], tri[2], tri[1]].iter() {
+                positions.push(position(face.vertices[c]));
+                let texel = match (rect, face.texture) {
+                    (Some((rx, ry, _, _)), Some((_, uv))) => {
+                        [rx as f32 + uv[c][0] as f32, ry as f32 + uv[c][1] as f32]
+                    }
+                    _ => white_uv,
+                };
+                let (aw, ah) = atlas.map(|a| a.size).unwrap_or((1, 1));
+                uvs.push([texel[0] / aw as f32, texel[1] / ah as f32]);
+                colours.push(shade(face.colors[c]));
+            }
+        }
+    }
     Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
-        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, flat_positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
         .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colours)
         .with_computed_flat_normals()
 }
 
@@ -1164,6 +1374,7 @@ fn menu_bar(
     mut reload: ResMut<ReloadRequest>,
     mut editor: Option<ResMut<Editor>>,
     mut status: ResMut<StatusMessage>,
+    mut view: ResMut<ViewMode>,
 ) {
     let Ok(ctx) = contexts.ctx_mut() else { return };
     egui::TopBottomPanel::top("menu").show(ctx, |ui| {
@@ -1241,6 +1452,11 @@ fn menu_bar(
                         }
                     }
                     ui.close();
+                }
+            });
+            ui.menu_button("View", |ui| {
+                if ui.checkbox(&mut view.textured, "Textures").changed() {
+                    *reload = ReloadRequest::FromEditor;
                 }
             });
             ui.menu_button("Edit", |ui| {
@@ -1323,6 +1539,9 @@ fn info_panel(
                     ui.label(format!("Grid: {w} x {d}"));
                 }
                 ui.label(format!("Pieces: {}", editor.pieces.len()));
+                if let Some(note) = &editor.texture_note {
+                    ui.colored_label(egui::Color32::YELLOW, note);
+                }
                 if let Some(report) = &editor.last_report {
                     if !report.errors.is_empty() {
                         ui.separator();
@@ -1469,6 +1688,26 @@ fn save_paths_on_change(paths: Res<Paths>, mut status: ResMut<StatusMessage>) {
     }
     if let Err(e) = paths.save() {
         status.0 = format!("could not save paths: {e}");
+    }
+}
+
+/// Dev aid: with `PARKED_SCREENSHOT=<file.png>` set, save a screenshot once a
+/// park has been on screen for a moment, then quit.
+fn dev_screenshot(
+    mut commands: Commands,
+    editor: Option<Res<Editor>>,
+    mut frames: Local<u32>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let Some(path) = std::env::var_os("PARKED_SCREENSHOT") else { return };
+    if editor.is_none() {
+        return;
+    }
+    *frames += 1;
+    if *frames == 60 {
+        commands.spawn(Screenshot::primary_window()).observe(save_to_disk(PathBuf::from(path)));
+    } else if *frames == 120 {
+        exit.write(AppExit::Success);
     }
 }
 
