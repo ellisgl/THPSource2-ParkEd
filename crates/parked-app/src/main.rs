@@ -1845,7 +1845,10 @@ fn unsaved_prompt(
     ctx: &egui::Context,
     prompt: &mut UnsavedPrompt,
     editor: Option<&mut Editor>,
-    paths: &mut Paths,
+    // Borrowed as the resource, not as `&mut Paths`: this runs every frame,
+    // and turning it into `&mut Paths` marks the paths changed, which
+    // rewrites the saved paths file each frame.
+    paths: &mut ResMut<Paths>,
     reload: &mut ReloadRequest,
     status: &mut StatusMessage,
     exit: &mut MessageWriter<AppExit>,
