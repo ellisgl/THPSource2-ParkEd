@@ -67,9 +67,15 @@ fn main() -> anyhow::Result<()> {
         .init_resource::<ViewMode>()
         .init_resource::<NewParkDialog>()
         .init_resource::<GapView>()
+        .init_resource::<UnsavedPrompt>()
         .init_gizmo_group::<GapGizmos>()
         .init_gizmo_group::<SelectedGapGizmos>()
-        .add_plugins(DefaultPlugins)
+        // The window's close button asks first when there are unsaved changes
+        // (on_close_requested), so the window doesn't close by itself.
+        .add_plugins(DefaultPlugins.set(WindowPlugin {
+            close_when_requested: false,
+            ..default()
+        }))
         .add_plugins(MeshPickingPlugin)
         .add_plugins(EguiPlugin::default())
         .add_systems(Startup, (setup_persistent, request_initial_load))
@@ -84,6 +90,7 @@ fn main() -> anyhow::Result<()> {
                 update_placement_preview,
                 dev_screenshot,
                 draw_gaps,
+                on_close_requested,
             ),
         )
         .add_systems(EguiPrimaryContextPass, (menu_bar, info_panel, palette_panel).chain())
@@ -428,6 +435,43 @@ struct UiFocus {
     keyboard: bool,
     /// The pointer is over a panel or menu.
     pointer: bool,
+}
+
+/// Something that would throw away the park's unsaved edits.
+#[derive(Clone, Debug, PartialEq)]
+enum Discard {
+    /// Open another park.
+    Open(PathBuf),
+    /// Point at another THawk2.exe (the park is read from disk again).
+    SetExe(PathBuf),
+    /// Point at another data folder (the park is read from disk again).
+    SetDataDir(PathBuf),
+    /// Go back to the park's saved file.
+    Revert(PathBuf),
+    /// Start a new park.
+    New { theme: u32, version: u32 },
+    /// Close ParkEd.
+    Quit,
+}
+
+impl Discard {
+    /// How the prompt names what is about to happen.
+    fn doing(&self) -> &'static str {
+        match self {
+            Discard::Open(_) => "opening another park",
+            Discard::SetExe(_) => "changing THawk2.exe",
+            Discard::SetDataDir(_) => "changing the data folder",
+            Discard::Revert(_) => "reverting",
+            Discard::New { .. } => "starting a new park",
+            Discard::Quit => "quitting",
+        }
+    }
+}
+
+/// A [`Discard`] waiting for the player to save, not save, or cancel.
+#[derive(Resource, Default)]
+struct UnsavedPrompt {
+    pending: Option<Discard>,
 }
 
 /// Non-fatal UI state when there is no loaded park yet.
@@ -1592,9 +1636,15 @@ fn menu_bar(
     mut view: ResMut<ViewMode>,
     mut new_park: ResMut<NewParkDialog>,
     mut gap_view: ResMut<GapView>,
+    mut prompt: ResMut<UnsavedPrompt>,
+    mut exit: MessageWriter<AppExit>,
 ) {
     let Ok(ctx) = contexts.ctx_mut() else { return };
-    new_park_window(ctx, &mut new_park, editor.as_deref(), &paths, &mut reload);
+    if let Some((theme, version)) = new_park_window(ctx, &mut new_park, &paths) {
+        let action = Discard::New { theme, version };
+        ask_or_discard(action, editor.as_deref(), &mut prompt, &mut paths, &mut reload, &mut exit);
+    }
+    unsaved_prompt(ctx, &mut prompt, editor.as_deref_mut(), &mut paths, &mut reload, &mut status, &mut exit);
     egui::TopBottomPanel::top("menu").show(ctx, |ui| {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
@@ -1607,8 +1657,8 @@ fn menu_bar(
                         .add_filter("THPS2 Custom Park", &["prk", "PRK"])
                         .pick_file()
                     {
-                        paths.prk = Some(p);
-                        *reload = ReloadRequest::FromDisk;
+                        let action = Discard::Open(p);
+                        ask_or_discard(action, editor.as_deref(), &mut prompt, &mut paths, &mut reload, &mut exit);
                     }
                     ui.close();
                 }
@@ -1617,15 +1667,15 @@ fn menu_bar(
                         .add_filter("Executable", &["exe", "EXE"])
                         .pick_file()
                     {
-                        paths.exe = Some(p);
-                        *reload = ReloadRequest::FromDisk;
+                        let action = Discard::SetExe(p);
+                        ask_or_discard(action, editor.as_deref(), &mut prompt, &mut paths, &mut reload, &mut exit);
                     }
                     ui.close();
                 }
                 if ui.button("Set Data Folder...").clicked() {
                     if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                        paths.data_dir = Some(p);
-                        *reload = ReloadRequest::FromDisk;
+                        let action = Discard::SetDataDir(p);
+                        ask_or_discard(action, editor.as_deref(), &mut prompt, &mut paths, &mut reload, &mut exit);
                     }
                     ui.close();
                 }
@@ -1636,8 +1686,10 @@ fn menu_bar(
                     .add_enabled(saved.is_some(), egui::Button::new("Revert to Saved"))
                     .clicked()
                 {
-                    paths.prk = saved;
-                    *reload = ReloadRequest::FromDisk;
+                    if let Some(saved) = saved {
+                        let action = Discard::Revert(saved);
+                        ask_or_discard(action, editor.as_deref(), &mut prompt, &mut paths, &mut reload, &mut exit);
+                    }
                     ui.close();
                 }
                 let can_save = editor.is_some();
@@ -1645,28 +1697,7 @@ fn menu_bar(
                 let save_as = ui.add_enabled(can_save, egui::Button::new("Save As...")).clicked();
                 if save || save_as {
                     if let Some(ref mut editor) = editor {
-                        // A new park has no file yet: Save asks for one too.
-                        let target = if save_as || editor.source.is_none() {
-                            rfd::FileDialog::new()
-                                .add_filter("THPS2 Custom Park", &["prk", "PRK"])
-                                .set_file_name(with_prk_extension(editor.display_name().into())
-                                    .to_string_lossy())
-                                .save_file()
-                                .map(with_prk_extension)
-                        } else {
-                            editor.source.clone()
-                        };
-                        if let Some(path) = target {
-                            match save_editor(editor, &path) {
-                                Ok(()) => {
-                                    status.0 = format!("Saved {}", path.display());
-                                    editor.source = Some(path.clone());
-                                    // Remember it for next time.
-                                    paths.prk = Some(path);
-                                }
-                                Err(e) => status.0 = format!("save error: {e:#}"),
-                            }
-                        }
+                        save_park(editor, &mut paths, &mut status, save_as);
                     }
                     ui.close();
                 }
@@ -1720,6 +1751,147 @@ fn with_prk_extension(path: PathBuf) -> PathBuf {
         name.push(".PRK");
         PathBuf::from(name)
     }
+}
+
+/// File > Save (or Save As): writes the park, asking for a file when it has
+/// none yet or `save_as` is set. True when it was saved.
+fn save_park(editor: &mut Editor, paths: &mut Paths, status: &mut StatusMessage, save_as: bool) -> bool {
+    // A new park has no file yet: Save asks for one too.
+    let target = if save_as || editor.source.is_none() {
+        rfd::FileDialog::new()
+            .add_filter("THPS2 Custom Park", &["prk", "PRK"])
+            .set_file_name(with_prk_extension(editor.display_name().into()).to_string_lossy())
+            .save_file()
+            .map(with_prk_extension)
+    } else {
+        editor.source.clone()
+    };
+    let Some(path) = target else { return false };
+    match save_editor(editor, &path) {
+        Ok(()) => {
+            status.0 = format!("Saved {}", path.display());
+            editor.source = Some(path.clone());
+            // Remember it for next time.
+            paths.prk = Some(path);
+            true
+        }
+        Err(e) => {
+            status.0 = format!("save error: {e:#}");
+            false
+        }
+    }
+}
+
+/// Does `action` at once when nothing would be lost, else holds it for the
+/// unsaved-changes prompt.
+fn ask_or_discard(
+    action: Discard,
+    editor: Option<&Editor>,
+    prompt: &mut UnsavedPrompt,
+    paths: &mut Paths,
+    reload: &mut ReloadRequest,
+    exit: &mut MessageWriter<AppExit>,
+) {
+    if editor.is_some_and(|e| e.dirty) {
+        prompt.pending = Some(action);
+    } else {
+        discard(action, paths, reload, exit);
+    }
+}
+
+/// Does `action`, unsaved edits or not.
+fn discard(action: Discard, paths: &mut Paths, reload: &mut ReloadRequest, exit: &mut MessageWriter<AppExit>) {
+    match action {
+        Discard::Open(path) | Discard::Revert(path) => {
+            paths.prk = Some(path);
+            *reload = ReloadRequest::FromDisk;
+        }
+        Discard::SetExe(path) => {
+            paths.exe = Some(path);
+            *reload = ReloadRequest::FromDisk;
+        }
+        Discard::SetDataDir(path) => {
+            paths.data_dir = Some(path);
+            *reload = ReloadRequest::FromDisk;
+        }
+        Discard::New { theme, version } => *reload = ReloadRequest::New { theme, version },
+        Discard::Quit => {
+            exit.write(AppExit::Success);
+        }
+    }
+}
+
+/// The unsaved-changes prompt: Save, Don't Save or Cancel (Revert or Cancel
+/// for File > Revert to Saved, where losing the edits is the point).
+fn unsaved_prompt(
+    ctx: &egui::Context,
+    prompt: &mut UnsavedPrompt,
+    editor: Option<&mut Editor>,
+    paths: &mut Paths,
+    reload: &mut ReloadRequest,
+    status: &mut StatusMessage,
+    exit: &mut MessageWriter<AppExit>,
+) {
+    let Some(action) = prompt.pending.clone() else { return };
+    let Some(editor) = editor else {
+        // No park, nothing to lose.
+        prompt.pending = None;
+        discard(action, paths, reload, exit);
+        return;
+    };
+    let name = editor.display_name();
+    let revert = matches!(action, Discard::Revert(_));
+    let (mut save, mut drop, mut cancel) = (false, false, false);
+    let modal = egui::Modal::new(egui::Id::new("unsaved_changes")).show(ctx, |ui| {
+        ui.set_width(340.0);
+        ui.heading("Unsaved Changes");
+        ui.add_space(4.0);
+        if revert {
+            ui.label(format!("Throw away your changes to {name} and go back to the saved file?"));
+        } else {
+            ui.label(format!("Save your changes to {name} before {}?", action.doing()));
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if revert {
+                drop = ui.button("Revert").clicked();
+            } else {
+                save = ui.button("Save").clicked();
+                drop = ui.button("Don't Save").clicked();
+            }
+            cancel = ui.button("Cancel").clicked();
+        });
+    });
+    // Escape or a click outside cancels.
+    cancel |= modal.should_close();
+    if save {
+        // Saving can fail, or the file dialog be cancelled: then the prompt stays.
+        if save_park(editor, paths, status, false) {
+            prompt.pending = None;
+            discard(action, paths, reload, exit);
+        }
+    } else if drop {
+        prompt.pending = None;
+        discard(action, paths, reload, exit);
+    } else if cancel {
+        prompt.pending = None;
+    }
+}
+
+/// The window's close button: quits, or asks first when there are unsaved
+/// changes.
+fn on_close_requested(
+    mut requests: MessageReader<bevy::window::WindowCloseRequested>,
+    editor: Option<Res<Editor>>,
+    mut prompt: ResMut<UnsavedPrompt>,
+    mut paths: ResMut<Paths>,
+    mut reload: ResMut<ReloadRequest>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if requests.read().count() == 0 {
+        return;
+    }
+    ask_or_discard(Discard::Quit, editor.as_deref(), &mut prompt, &mut paths, &mut reload, &mut exit);
 }
 
 fn save_editor(editor: &mut Editor, path: &std::path::Path) -> anyhow::Result<()> {
@@ -1862,6 +2034,7 @@ fn palette_panel(
     mut focus: ResMut<UiFocus>,
     preview: Res<PreviewState>,
     mut gap_view: ResMut<GapView>,
+    prompt: Res<UnsavedPrompt>,
 ) {
     let Ok(ctx) = contexts.ctx_mut() else { return };
     egui::SidePanel::right("palette")
@@ -1910,8 +2083,10 @@ fn palette_panel(
                 }
             });
         });
-    focus.keyboard = ctx.wants_keyboard_input();
-    focus.pointer = ctx.is_pointer_over_area() || ctx.wants_pointer_input();
+    // While the unsaved-changes prompt is up, the park takes no keys or clicks.
+    let asking = prompt.pending.is_some();
+    focus.keyboard = ctx.wants_keyboard_input() || asking;
+    focus.pointer = ctx.is_pointer_over_area() || ctx.wants_pointer_input() || asking;
 }
 
 /// Remember the chosen paths for the next run.
@@ -2280,16 +2455,11 @@ fn dev_screenshot(
     }
 }
 
-/// The File > New Park window: pick a theme and a size.
-fn new_park_window(
-    ctx: &egui::Context,
-    dialog: &mut NewParkDialog,
-    editor: Option<&Editor>,
-    paths: &Paths,
-    reload: &mut ReloadRequest,
-) {
+/// The File > New Park window: pick a theme and a size. The theme and size
+/// (version) when Create is clicked.
+fn new_park_window(ctx: &egui::Context, dialog: &mut NewParkDialog, paths: &Paths) -> Option<(u32, u32)> {
     if !dialog.open {
-        return;
+        return None;
     }
     let mut open = true;
     let mut create = false;
@@ -2335,12 +2505,6 @@ fn new_park_window(
                     "Set THawk2.exe first (File \u{2192} Set THawk2.exe).",
                 );
             }
-            if let Some(editor) = editor.filter(|e| e.dirty) {
-                ui.colored_label(
-                    egui::Color32::YELLOW,
-                    format!("Unsaved changes to {} will be lost.", editor.display_name()),
-                );
-            }
             ui.separator();
             ui.horizontal(|ui| {
                 create = ui
@@ -2349,10 +2513,8 @@ fn new_park_window(
                 cancel = ui.button("Cancel").clicked();
             });
         });
-    if create {
-        *reload = ReloadRequest::New { theme: dialog.theme, version: dialog.version };
-    }
     dialog.open = open && !create && !cancel;
+    create.then_some((dialog.theme, dialog.version))
 }
 
 #[cfg(test)]
