@@ -36,6 +36,9 @@ pub struct PsxModel {
     pub triangles: Vec<[u32; 3]>,
     /// The visible faces, with their texturing and shading.
     pub faces: Vec<PsxFace>,
+    /// The faces flagged invisible: not drawn in play, but some pieces are
+    /// made only of them (the start points), and the park editor shows them.
+    pub hidden_faces: Vec<PsxFace>,
 }
 
 /// One visible face, triangulated the same way as [`PsxModel::triangles`].
@@ -199,6 +202,7 @@ fn parse_model(data: &[u8], ptr: usize, palette: &[[u8; 4]]) -> Result<PsxModel,
 
     let mut triangles = Vec::new();
     let mut faces = Vec::new();
+    let mut hidden_faces = Vec::new();
     let mut cursor = faces_off;
     for _ in 0..face_count {
         if data.len() < cursor + 4 {
@@ -241,8 +245,7 @@ fn parse_model(data: &[u8], ptr: usize, palette: &[[u8; 4]]) -> Result<PsxModel,
 
         let visible = face_flags & FACEFLAGS_INVISIBLE == 0;
         let is_quad = face_flags & FACEFLAGS_TRIANGLE == 0;
-        if visible
-            && v0 < vertex_count
+        if v0 < vertex_count
             && v1 < vertex_count
             && v2 < vertex_count
             && (!is_quad || v3 < vertex_count)
@@ -253,10 +256,14 @@ fn parse_model(data: &[u8], ptr: usize, palette: &[[u8; 4]]) -> Result<PsxModel,
             let corners: Vec<[usize; 3]> =
                 if is_quad { vec![[2, 3, 1], [2, 1, 0]] } else { vec![[2, 1, 0]] };
             let vertices = [v0 as u32, v1 as u32, v2 as u32, v3 as u32];
-            for t in &corners {
-                triangles.push([vertices[t[0]], vertices[t[1]], vertices[t[2]]]);
+            if visible {
+                for t in &corners {
+                    triangles.push([vertices[t[0]], vertices[t[1]], vertices[t[2]]]);
+                }
+                faces.push(PsxFace { triangles: corners, vertices, texture, colors });
+            } else {
+                hidden_faces.push(PsxFace { triangles: corners, vertices, texture, colors });
             }
-            faces.push(PsxFace { triangles: corners, vertices, texture, colors });
         }
 
         // Advance by the stored face length; if the file reports less than
@@ -273,7 +280,7 @@ fn parse_model(data: &[u8], ptr: usize, palette: &[[u8; 4]]) -> Result<PsxModel,
     // the normals themselves yet.
     let _ = plane_count;
 
-    Ok(PsxModel { bbox, vertices, triangles, faces })
+    Ok(PsxModel { bbox, vertices, triangles, faces, hidden_faces })
 }
 
 #[cfg(test)]
@@ -367,12 +374,18 @@ mod tests {
     }
 
     #[test]
-    fn invisible_face_is_skipped() {
+    fn invisible_face_is_kept_apart() {
         let verts = vec![[0, 0, 0], [10, 0, 0], [10, 0, 10], [0, 0, 10]];
         let faces = vec![(FACEFLAGS_INVISIBLE, [0, 1, 2, 3])]; // quad + invisible
         let data = synthetic_psx(&[([0; 6], verts, faces)]);
         let lib = PsxLibrary::parse(&data).unwrap();
-        assert!(lib.models[0].triangles.is_empty());
+        let model = &lib.models[0];
+        // Not drawn in play, nor collided with...
+        assert!(model.triangles.is_empty());
+        assert!(model.faces.is_empty());
+        // ...but kept for the editor, as a quad.
+        assert_eq!(model.hidden_faces.len(), 1);
+        assert_eq!(model.hidden_faces[0].triangles.len(), 2);
     }
 
     #[test]
