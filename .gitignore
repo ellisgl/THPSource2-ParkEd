@@ -1,0 +1,6 @@
+/target
+**/*.rs.bk
+Cargo.lock.bak
+
+# User-local game data pointers
+.parked-local.toml

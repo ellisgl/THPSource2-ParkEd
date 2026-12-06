@@ -1,0 +1,22 @@
+[package]
+name = "parked-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "ParkEd GUI: Bevy 3D viewport plus egui panels"
+
+[[bin]]
+name = "parked-app"
+path = "src/main.rs"
+
+[dependencies]
+parked-prk = { workspace = true }
+parked-data = { workspace = true }
+parked-core = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+bevy = { workspace = true }
+bevy_egui = { workspace = true }

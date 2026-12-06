@@ -1,0 +1,21 @@
+[package]
+name = "parked-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Headless park validate/convert tool"
+
+[[bin]]
+name = "parked"
+path = "src/main.rs"
+
+[dependencies]
+parked-prk = { workspace = true }
+parked-data = { workspace = true }
+parked-core = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

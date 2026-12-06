@@ -1,0 +1,12 @@
+[package]
+name = "parked-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Editor model: scene, placement rules, budget, gaps, undo/redo"
+
+[dependencies]
+parked-prk = { workspace = true }
+thiserror = { workspace = true }

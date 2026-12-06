@@ -1,0 +1,13 @@
+[package]
+name = "parked-data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Piece-table extraction from THawk2.exe and SKED<n>.PSX model loading"
+
+[dependencies]
+parked-prk = { workspace = true }
+thiserror = { workspace = true }
+byteorder = { workspace = true }
