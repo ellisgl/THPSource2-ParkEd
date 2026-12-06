@@ -10,4 +10,3 @@ description = "Piece-table extraction from THawk2.exe and SKED<n>.PSX model load
 [dependencies]
 parked-prk = { workspace = true }
 thiserror = { workspace = true }
-byteorder = { workspace = true }

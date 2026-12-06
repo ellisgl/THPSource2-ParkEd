@@ -4073,7 +4073,6 @@ dependencies = [
 name = "parked-data"
 version = "0.1.0"
 dependencies = [
- "byteorder",
  "parked-prk",
  "thiserror 2.0.21",
 ]
