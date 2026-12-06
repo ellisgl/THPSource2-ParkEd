@@ -210,8 +210,8 @@ impl Park {
 
         for cell in &self.cells {
             let mut rot_bits: u16 = 0;
-            for k in 0..NUM_LAYERS {
-                rot_bits |= ((cell.rotations[k] & 0b11) as u16) << (2 * k);
+            for (k, rotation) in cell.rotations.iter().enumerate().take(NUM_LAYERS) {
+                rot_bits |= ((rotation & 0b11) as u16) << (2 * k);
             }
             let packed = (rot_bits << 3) | ((cell.layers & 0b111) as u16);
             out.extend_from_slice(&cell.refs);

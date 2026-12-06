@@ -22,8 +22,6 @@ parked-core = { path = "crates/parked-core" }
 
 anyhow = "1"
 thiserror = "2"
-bytes = "1"
-byteorder = "1"
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
