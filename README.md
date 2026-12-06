@@ -51,6 +51,21 @@ cargo run -p parked-app --release
 The app also takes `--prk <file>`, `--exe <THawk2.exe>` and
 `--data-dir <folder>`, which win over the saved paths.
 
+## Releases
+
+Linux and Windows downloads are on the
+[Releases](https://github.com/ellisgl/THPSource2-ParkEd/releases) page. To
+make one, set the workspace `version` in `Cargo.toml`, merge that to `main`,
+then tag it:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+The Release workflow checks that the tag matches the version, builds both
+platforms, and publishes them with a `SHA256SUMS` file.
+
 ## Layout
 
 - `crates/parked-prk`: the `.prk` file format and layout math (engine-agnostic).
