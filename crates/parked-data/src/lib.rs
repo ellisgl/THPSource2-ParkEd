@@ -8,6 +8,7 @@ use thiserror::Error;
 
 pub mod gaps;
 pub mod pe;
+pub mod piece_build;
 pub mod pieces;
 pub mod psx;
 pub mod psx_file;
