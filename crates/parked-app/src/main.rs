@@ -187,8 +187,8 @@ struct Editor {
     /// Pieces the user can place in this theme: `(piece_id, name)`.
     palette: Vec<(u8, String)>,
     /// Snapshots of `pieces` before each edit.
-    undo: Vec<Vec<ParkPiece>>,
-    redo: Vec<Vec<ParkPiece>>,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
     /// Frame the camera on the park at the next render (fresh load only).
     needs_frame: bool,
     /// Bumped whenever `pieces` changes.
@@ -205,9 +205,20 @@ impl Editor {
             .unwrap_or_else(|| "Untitled".into())
     }
 
-    /// Record the current pieces before an edit.
+    fn snapshot(&self) -> Snapshot {
+        Snapshot { pieces: self.pieces.clone(), items: self.base.items }
+    }
+
+    fn restore(&mut self, snap: Snapshot) -> Snapshot {
+        let now = self.snapshot();
+        self.pieces = snap.pieces;
+        self.base.items = snap.items;
+        now
+    }
+
+    /// Record the pieces and gaps before an edit.
     fn checkpoint(&mut self) {
-        self.undo.push(self.pieces.clone());
+        self.undo.push(self.snapshot());
         if self.undo.len() > UNDO_LIMIT {
             self.undo.remove(0);
         }
@@ -218,7 +229,8 @@ impl Editor {
 
     fn undo(&mut self) -> bool {
         let Some(prev) = self.undo.pop() else { return false };
-        self.redo.push(std::mem::replace(&mut self.pieces, prev));
+        let now = self.restore(prev);
+        self.redo.push(now);
         self.dirty = true;
         self.version += 1;
         true
@@ -226,10 +238,29 @@ impl Editor {
 
     fn redo(&mut self) -> bool {
         let Some(next) = self.redo.pop() else { return false };
-        self.undo.push(std::mem::replace(&mut self.pieces, next));
+        let now = self.restore(next);
+        self.undo.push(now);
         self.dirty = true;
         self.version += 1;
         true
+    }
+
+    /// Change gap record `index`, as an undo step. The change goes to the
+    /// last build as well, so the park shows it without a rebuild.
+    fn edit_gap(&mut self, index: usize, change: impl Fn(&mut parked_prk::ItemRecord)) {
+        self.checkpoint();
+        change(&mut self.base.items[index]);
+        if let Some(report) = &mut self.last_report {
+            change(&mut report.park.items[index]);
+        }
+    }
+
+    /// Free gap record `index` and let go of the pieces' claims on it.
+    fn delete_gap(&mut self, index: usize) {
+        self.edit_gap(index, |item| *item = parked_prk::item_freed(item));
+        for piece in &mut self.pieces {
+            piece.gap_ends.retain(|&(i, _)| i as usize != index);
+        }
     }
 
     fn place(&mut self, piece_id: u8, x: i32, z: i32, layer: i32, rotation: u8) {
@@ -240,6 +271,12 @@ impl Editor {
                 .with_label(format!("{name}@({x},{z},{layer})")),
         );
     }
+}
+
+/// What an undo step restores: the pieces and the gap records.
+struct Snapshot {
+    pieces: Vec<ParkPiece>,
+    items: [parked_prk::ItemRecord; parked_prk::NUM_ITEMS],
 }
 
 /// The piece the palette has armed for placing, if any.
@@ -273,11 +310,13 @@ struct NewParkDialog {
 struct GapView {
     selected: Option<usize>,
     show: bool,
+    /// The name being typed for gap `.0`.
+    name_edit: Option<(usize, String)>,
 }
 
 impl Default for GapView {
     fn default() -> Self {
-        Self { selected: None, show: true }
+        Self { selected: None, show: true, name_edit: None }
     }
 }
 
@@ -469,7 +508,9 @@ fn new_editor(theme: u32, version: u32, paths: &Paths) -> anyhow::Result<Editor>
 
 /// Load the piece tables, models and textures `park` needs and wrap it all
 /// in an [`Editor`].
-fn editor_for_park(park: Park, source: Option<PathBuf>, paths: &Paths) -> anyhow::Result<Editor> {
+fn editor_for_park(mut park: Park, source: Option<PathBuf>, paths: &Paths) -> anyhow::Result<Editor> {
+    // Older parks keep their gap records in another layout; edit the current one.
+    park.upgrade();
     let exe_path = paths.exe.as_ref().context("no THawk2.exe chosen (File \u{2192} Set THawk2.exe)")?;
     let tables = PieceTables::from_exe(exe_path).context("loading piece tables")?;
     let gap_tables = GapTables::from_exe(exe_path).ok();
@@ -1594,7 +1635,7 @@ fn info_panel(
     mut contexts: EguiContexts,
     paths: Res<Paths>,
     status: Res<StatusMessage>,
-    editor: Option<Res<Editor>>,
+    mut editor: Option<ResMut<Editor>>,
     selection: Res<Selection>,
     mut gap_view: ResMut<GapView>,
     q: Query<&PieceInfo>,
@@ -1676,7 +1717,7 @@ fn info_panel(
                         .unwrap_or_else(|| "\u{2014}".into())
                 ));
             });
-            if let Some(editor) = editor.as_deref() {
+            if let Some(editor) = editor.as_deref_mut() {
                 ui.separator();
                 gaps_list(ui, editor, &mut gap_view);
             }
@@ -1907,9 +1948,31 @@ fn draw_gaps(
     }
 }
 
+/// Would a gap end with this turn and reach stay inside the park? The
+/// in-game editor refuses a reach that runs off the grid (`adjust_gap`).
+fn reach_fits(
+    end: &parked_prk::GapEnd,
+    footprint: (i32, i32),
+    size: (u32, u32),
+    turn: u8,
+    before: u8,
+    after: u8,
+) -> bool {
+    let (x, z) = (end.x as i32, end.z as i32);
+    let (w, d) = footprint;
+    let (gw, gd) = (size.0 as i32, size.1 as i32);
+    let (b, a) = (before as i32, after as i32);
+    match turn & 3 {
+        0 => z + d + b <= gd && z - a >= 0,
+        1 => x + w + b <= gw && x - a >= 0,
+        2 => z - b >= 0 && z + d + a <= gd,
+        _ => x - b >= 0 && x + w + a <= gw,
+    }
+}
+
 /// The Gaps section of the left panel: every used gap; picking one
-/// highlights it in the park.
-fn gaps_list(ui: &mut egui::Ui, editor: &Editor, view: &mut GapView) {
+/// highlights it in the park and opens its settings.
+fn gaps_list(ui: &mut egui::Ui, editor: &mut Editor, view: &mut GapView) {
     let gaps = used_gaps(editor);
     ui.heading(format!("Gaps ({}/{})", gaps.len(), parked_prk::NUM_ITEMS));
     if gaps.is_empty() {
@@ -1936,23 +1999,114 @@ fn gaps_list(ui: &mut egui::Ui, editor: &Editor, view: &mut GapView) {
             );
             if ui.selectable_label(chosen, label).clicked() {
                 view.selected = if chosen { None } else { Some(*index) };
+                view.name_edit = None;
             }
         });
         if chosen {
-            for e in 0..2 {
-                let end = parked_prk::item_gap_end(item, e);
-                ui.label(format!(
-                    "    End {}: cell ({}, {}), layer {}, {}, reach {} / {}",
-                    e + 1,
-                    end.x,
-                    end.z,
-                    end.layer,
-                    turn_name(end.turn),
-                    end.before,
-                    end.after,
-                ));
-            }
+            egui::Frame::group(ui.style()).show(ui, |ui| gap_settings(ui, editor, view, *index, item));
         }
+    }
+}
+
+/// The settings of one gap: name, type, points, each end's side and reach,
+/// and Delete. Every change is an undo step.
+fn gap_settings(
+    ui: &mut egui::Ui,
+    editor: &mut Editor,
+    view: &mut GapView,
+    index: usize,
+    item: &parked_prk::ItemRecord,
+) {
+    // Name: typed into a buffer, kept when the field is left or Enter pressed.
+    ui.horizontal(|ui| {
+        ui.label("Name:");
+        if view.name_edit.as_ref().is_none_or(|(i, _)| *i != index) {
+            view.name_edit = Some((index, parked_prk::item_name(item)));
+        }
+        let (_, text) = view.name_edit.as_mut().unwrap();
+        let response = ui.add(
+            egui::TextEdit::singleline(text)
+                .char_limit(parked_prk::GAP_NAME_MAX)
+                .desired_width(170.0),
+        );
+        if response.lost_focus() && *text != parked_prk::item_name(item) {
+            let name = text.clone();
+            editor.edit_gap(index, |it| parked_prk::set_item_name(it, &name));
+            view.name_edit = None;
+        }
+    });
+
+    let tables = editor.gap_tables.clone();
+    if let Some(tables) = &tables {
+        let current = parked_prk::item_gap_type(item);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Type:");
+            for (number, name) in &tables.types {
+                if ui.selectable_label(current == *number, name).clicked() && current != *number {
+                    let n = *number;
+                    editor.edit_gap(index, |it| parked_prk::set_gap_type(it, n));
+                }
+            }
+        });
+        let points = parked_prk::item_points_index(item);
+        ui.horizontal(|ui| {
+            ui.label("Points:");
+            let shown = tables.points.get(points as usize).map(|p| p.to_string()).unwrap_or_default();
+            egui::ComboBox::from_id_salt(("gap_points", index))
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    for (k, value) in tables.points.iter().enumerate() {
+                        if ui.selectable_label(points as usize == k, value.to_string()).clicked()
+                            && points as usize != k
+                        {
+                            editor.edit_gap(index, |it| parked_prk::set_points_index(it, k as u8));
+                        }
+                    }
+                });
+        });
+    } else {
+        ui.label("(Gap types and points could not be read from THawk2.exe.)");
+    }
+
+    let Ok(size) = editor.base.size() else { return };
+    for e in 0..2 {
+        let end = parked_prk::item_gap_end(item, e);
+        let footprint = end_footprint(editor, &end);
+        ui.separator();
+        ui.label(format!("End {}: cell ({}, {}), layer {}", e + 1, end.x, end.z, end.layer));
+        ui.horizontal(|ui| {
+            ui.label("Side:");
+            for turn in 0..4u8 {
+                let label = turn_name(turn).trim_end_matches(" side");
+                if ui.selectable_label(end.turn == turn, label).clicked() && end.turn != turn {
+                    // Like the game, a new side starts with no reach.
+                    editor.edit_gap(index, |it| parked_prk::set_gap_end_shape(it, e, turn, 0, 0));
+                }
+            }
+        });
+        for (label, is_before) in [("Reach one way:", true), ("Reach other way:", false)] {
+            ui.horizontal(|ui| {
+                ui.label(label);
+                for r in 0..=3u8 {
+                    let (b, a) = if is_before { (r, end.after) } else { (end.before, r) };
+                    let current = if is_before { end.before } else { end.after };
+                    let fits = reach_fits(&end, footprint, size, end.turn, b, a);
+                    let button = ui.add_enabled(
+                        fits || current == r,
+                        egui::Button::selectable(current == r, r.to_string()),
+                    );
+                    if button.clicked() && current != r {
+                        editor.edit_gap(index, |it| parked_prk::set_gap_end_shape(it, e, end.turn, b, a));
+                    }
+                }
+            });
+        }
+    }
+    ui.separator();
+    if ui.button("Delete gap").clicked() {
+        editor.delete_gap(index);
+        view.selected = None;
+        view.name_edit = None;
     }
 }
 

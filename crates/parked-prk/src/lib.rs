@@ -352,6 +352,43 @@ pub fn item_points_index(item: &ItemRecord) -> u8 {
     item[10]
 }
 
+/// Room for a gap's name: the record's last 25 bytes, with its terminator.
+pub const GAP_NAME_MAX: usize = ITEM_BYTES - 12;
+
+/// Set one end's turn and reach (`before`/`after` are kept to 0..15).
+pub fn set_gap_end_shape(item: &mut ItemRecord, end: usize, turn: u8, before: u8, after: u8) {
+    let mut reach = u16::from_le_bytes([item[6], item[7]]);
+    for (slot, value) in [(end, before), (2 + end, after)] {
+        reach = (reach & !(0xf << (4 * slot))) | (((value & 0xf) as u16) << (4 * slot));
+    }
+    item[6..8].copy_from_slice(&reach.to_le_bytes());
+    let mut turns = u16::from_le_bytes([item[8], item[9]]);
+    turns = (turns & !(3 << (2 * end))) | (((turn & 3) as u16) << (2 * end));
+    item[8..10].copy_from_slice(&turns.to_le_bytes());
+}
+
+/// Set the gap's type number (its marker), keeping the turns.
+pub fn set_gap_type(item: &mut ItemRecord, number: u8) {
+    let word = u16::from_le_bytes([item[8], item[9]]);
+    let word = (word & 0xf) | ((number as u16) << 4);
+    item[8..10].copy_from_slice(&word.to_le_bytes());
+}
+
+pub fn set_points_index(item: &mut ItemRecord, index: u8) {
+    item[10] = index;
+}
+
+/// Set the name: printable ASCII only, cut to [`GAP_NAME_MAX`] characters.
+pub fn set_item_name(item: &mut ItemRecord, name: &str) {
+    let bytes: Vec<u8> = name
+        .bytes()
+        .filter(|b| (0x20..0x7f).contains(b))
+        .take(GAP_NAME_MAX)
+        .collect();
+    item[11..].fill(0);
+    item[11..11 + bytes.len()].copy_from_slice(&bytes);
+}
+
 pub fn item_name(item: &ItemRecord) -> String {
     let tail = &item[11..];
     let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
@@ -378,6 +415,24 @@ mod tests {
         assert_eq!((e0.x, e0.layer, e0.z, e0.turn, e0.before, e0.after), (11, 4, 6, 1, 3, 0));
         let e1 = item_gap_end(&item, 1);
         assert_eq!((e1.x, e1.layer, e1.z, e1.turn, e1.before, e1.after), (5, 0, 3, 0, 0, 3));
+    }
+
+    #[test]
+    fn gap_setters_round_trip() {
+        let mut item = blank_item(0);
+        set_gap_type(&mut item, 0x1d);
+        set_points_index(&mut item, 15);
+        set_item_name(&mut item, "BIG \u{e9}AIR OVER THE WHOLE PARK AND MORE");
+        set_gap_end_shape(&mut item, 0, 2, 3, 1);
+        set_gap_end_shape(&mut item, 1, 1, 0, 2);
+        assert_eq!(item_gap_type(&item), 0x1d);
+        assert!(item_is_used(&item));
+        assert_eq!(item_points_index(&item), 15);
+        assert_eq!(item_name(&item), "BIG AIR OVER THE WHOLE P");
+        let e0 = item_gap_end(&item, 0);
+        assert_eq!((e0.turn, e0.before, e0.after), (2, 3, 1));
+        let e1 = item_gap_end(&item, 1);
+        assert_eq!((e1.turn, e1.before, e1.after), (1, 0, 2));
     }
 
     #[test]
