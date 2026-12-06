@@ -16,6 +16,7 @@ parked-prk = { workspace = true }
 parked-data = { workspace = true }
 parked-core = { workspace = true }
 anyhow = { workspace = true }
+clap = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 bevy = { workspace = true }
