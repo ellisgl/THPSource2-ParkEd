@@ -8,6 +8,8 @@ use anyhow::Context;
 use bevy::asset::RenderAssetUsages;
 use bevy::input::mouse::{MouseMotion, MouseWheel};
 use bevy::mesh::PrimitiveTopology;
+use bevy::picking::mesh_picking::MeshPickingPlugin;
+use bevy::picking::Pickable;
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts, EguiPlugin, EguiPrimaryContextPass};
 use clap::Parser;
@@ -116,13 +118,37 @@ fn main() -> anyhow::Result<()> {
     App::new()
         .insert_resource(state)
         .insert_resource(ClearColor(Color::srgb(0.08, 0.09, 0.12)))
+        .init_resource::<Selection>()
         .add_plugins(DefaultPlugins)
+        .add_plugins(MeshPickingPlugin)
         .add_plugins(EguiPlugin::default())
         .add_systems(Startup, setup_scene)
-        .add_systems(Update, orbit_camera)
+        .add_systems(Update, (orbit_camera, apply_selection_highlight))
         .add_systems(EguiPrimaryContextPass, info_panel)
         .run();
     Ok(())
+}
+
+/// A placed piece in the scene. Copied from `Placement` so the info panel can
+/// read it without pulling the whole `LoadState`.
+#[derive(Component, Clone, Copy, Debug)]
+struct PieceInfo {
+    piece_id: u16,
+    x: u32,
+    z: u32,
+    layer: u32,
+    rotation: u8,
+    is_floor: bool,
+}
+
+#[derive(Resource, Default)]
+struct Selection {
+    current: Option<Entity>,
+    /// (entity, its base material handle) — lets us restore the base material
+    /// when the selection moves off the entity.
+    previous: Option<(Entity, Handle<StandardMaterial>)>,
+    highlight: Option<Handle<StandardMaterial>>,
+    dirty: bool,
 }
 
 /// Convert game units (y-down) to Bevy world units (y-up).
@@ -202,6 +228,13 @@ fn setup_scene(
         perceptual_roughness: 0.9,
         ..default()
     });
+    let highlight_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(1.0, 0.85, 0.2),
+        emissive: LinearRgba::new(0.6, 0.45, 0.0, 1.0),
+        perceptual_roughness: 0.4,
+        ..default()
+    });
+    commands.insert_resource(HighlightMaterial(highlight_mat.clone()));
 
     for p in &state.placements {
         let material = if p.is_floor {
@@ -221,12 +254,24 @@ fn setup_scene(
         };
         let mesh_handle = piece_meshes.get(&p.piece_id).cloned().unwrap_or_else(|| cube.clone());
         let pos = to_world(p.position);
-        commands.spawn((
-            Mesh3d(mesh_handle),
-            MeshMaterial3d(material),
-            Transform::from_translation(pos)
-                .with_rotation(Quat::from_rotation_y(-(p.rotation as f32) * std::f32::consts::FRAC_PI_2)),
-        ));
+        commands
+            .spawn((
+                Mesh3d(mesh_handle),
+                MeshMaterial3d(material),
+                Transform::from_translation(pos).with_rotation(Quat::from_rotation_y(
+                    -(p.rotation as f32) * std::f32::consts::FRAC_PI_2,
+                )),
+                PieceInfo {
+                    piece_id: p.piece_id,
+                    x: p.x,
+                    z: p.z,
+                    layer: p.layer,
+                    rotation: p.rotation,
+                    is_floor: p.is_floor,
+                },
+                Pickable::default(),
+            ))
+            .observe(on_pick);
     }
 
     // Light.
@@ -297,7 +342,47 @@ fn orbit_camera(
     }
 }
 
-fn info_panel(mut contexts: EguiContexts, state: Res<LoadState>) {
+#[derive(Resource)]
+struct HighlightMaterial(Handle<StandardMaterial>);
+
+fn on_pick(event: On<Pointer<Click>>, mut selection: ResMut<Selection>) {
+    selection.current = Some(event.event().entity);
+    selection.dirty = true;
+}
+
+fn apply_selection_highlight(
+    mut selection: ResMut<Selection>,
+    highlight: Res<HighlightMaterial>,
+    mut q: Query<&mut MeshMaterial3d<StandardMaterial>>,
+) {
+    if !selection.dirty {
+        return;
+    }
+    selection.dirty = false;
+    selection.highlight = Some(highlight.0.clone());
+
+    // Restore the previous entity's base material.
+    if let Some((prev_entity, prev_handle)) = selection.previous.take() {
+        if let Ok(mut mat) = q.get_mut(prev_entity) {
+            mat.0 = prev_handle;
+        }
+    }
+    // Swap the new entity's material for the highlight, keeping the original.
+    if let Some(entity) = selection.current {
+        if let Ok(mut mat) = q.get_mut(entity) {
+            let original = mat.0.clone();
+            selection.previous = Some((entity, original));
+            mat.0 = highlight.0.clone();
+        }
+    }
+}
+
+fn info_panel(
+    mut contexts: EguiContexts,
+    state: Res<LoadState>,
+    selection: Res<Selection>,
+    q: Query<&PieceInfo>,
+) {
     let Ok(ctx) = contexts.ctx_mut() else { return };
     egui::SidePanel::left("info")
         .default_width(260.0)
@@ -320,6 +405,21 @@ fn info_panel(mut contexts: EguiContexts, state: Res<LoadState>) {
             ui.separator();
             ui.label(&state.message);
             ui.separator();
-            ui.label("Right-drag: orbit\nScroll: zoom");
+            ui.label("Left-click: select\nRight-drag: orbit\nScroll: zoom");
+            ui.separator();
+            ui.heading("Selection");
+            match selection.current.and_then(|e| q.get(e).ok()) {
+                Some(info) => {
+                    let kind = if info.is_floor { "floor" } else { "piece" };
+                    ui.label(format!("Kind: {kind}"));
+                    ui.label(format!("Piece id: {} (0x{:02x})", info.piece_id, info.piece_id));
+                    ui.label(format!("Cell: ({}, {})", info.x, info.z));
+                    ui.label(format!("Layer: {}", info.layer));
+                    ui.label(format!("Rotation: {} quarter turn(s)", info.rotation));
+                }
+                None => {
+                    ui.label("Nothing selected");
+                }
+            }
         });
 }
