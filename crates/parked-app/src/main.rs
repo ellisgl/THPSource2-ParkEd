@@ -8,14 +8,16 @@ use bevy::asset::RenderAssetUsages;
 use bevy::input::keyboard::KeyCode;
 use bevy::input::mouse::{MouseMotion, MouseWheel};
 use bevy::mesh::PrimitiveTopology;
+use bevy::picking::hover::HoverMap;
 use bevy::picking::mesh_picking::MeshPickingPlugin;
+use bevy::picking::pointer::PointerId;
 use bevy::picking::Pickable;
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts, EguiPlugin, EguiPrimaryContextPass};
 use clap::Parser;
 
 use parked_core::{
-    build_park, cell_at, gaps_by_piece, layout, BuildReport, ParkPiece, PieceShape, Placement,
+    build_park, cell_at, position_of, gaps_by_piece, layout, BuildReport, ParkPiece, PieceShape, Placement,
     FILL_2X1_IDS, FILL_2X2_IDS, FILL_IDS, KIND_SOLID,
 };
 use parked_data::psx::{PsxLibrary, PsxModel};
@@ -58,6 +60,7 @@ fn main() -> anyhow::Result<()> {
         .init_resource::<ReloadRequest>()
         .init_resource::<Brush>()
         .init_resource::<UiFocus>()
+        .init_resource::<PreviewState>()
         .add_plugins(DefaultPlugins)
         .add_plugins(MeshPickingPlugin)
         .add_plugins(EguiPlugin::default())
@@ -70,6 +73,7 @@ fn main() -> anyhow::Result<()> {
                 orbit_camera,
                 apply_selection_highlight,
                 save_paths_on_change,
+                update_placement_preview,
             ),
         )
         .add_systems(EguiPrimaryContextPass, (menu_bar, info_panel, palette_panel).chain())
@@ -168,6 +172,8 @@ struct Editor {
     redo: Vec<Vec<ParkPiece>>,
     /// Frame the camera on the park at the next render (fresh load only).
     needs_frame: bool,
+    /// Bumped whenever `pieces` changes.
+    version: usize,
 }
 
 impl Editor {
@@ -179,12 +185,14 @@ impl Editor {
         }
         self.redo.clear();
         self.dirty = true;
+        self.version += 1;
     }
 
     fn undo(&mut self) -> bool {
         let Some(prev) = self.undo.pop() else { return false };
         self.redo.push(std::mem::replace(&mut self.pieces, prev));
         self.dirty = true;
+        self.version += 1;
         true
     }
 
@@ -192,6 +200,7 @@ impl Editor {
         let Some(next) = self.redo.pop() else { return false };
         self.undo.push(std::mem::replace(&mut self.pieces, next));
         self.dirty = true;
+        self.version += 1;
         true
     }
 
@@ -211,6 +220,33 @@ struct Brush {
     piece: Option<u8>,
     rotation: u8,
     filter: String,
+}
+
+/// The current scene's piece meshes, by piece id, for the placement preview.
+#[derive(Resource)]
+struct PieceMeshes {
+    by_id: HashMap<u16, Handle<Mesh>>,
+    cube: Handle<Mesh>,
+}
+
+/// The see-through piece that shows where a click would place the brush.
+#[derive(Component)]
+struct PlacementGhost;
+
+#[derive(Resource)]
+struct GhostMaterials {
+    ok: Handle<StandardMaterial>,
+    bad: Handle<StandardMaterial>,
+}
+
+/// Last preview, so it is only re-checked when the target changes.
+#[derive(Resource, Default)]
+struct PreviewState {
+    /// `(piece_id, x, z, layer, rotation, pieces version)`.
+    key: Option<(u8, i32, i32, i32, u8, usize)>,
+    valid: bool,
+    /// Why the placement would be refused, for the palette panel.
+    problem: Option<String>,
 }
 
 /// What egui is using this frame, so the 3D controls can stay out of its way.
@@ -273,7 +309,16 @@ struct OrbitCamera {
 
 // --- Startup -----------------------------------------------------------------
 
-fn setup_persistent(mut commands: Commands, mut materials: ResMut<Assets<StandardMaterial>>) {
+fn setup_persistent(
+    mut commands: Commands,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut gizmo_store: ResMut<GizmoConfigStore>,
+) {
+    let (gizmos, _) = gizmo_store.config_mut::<DefaultGizmoConfigGroup>();
+    gizmos.line.width = 4.0;
+    // Draw the footprint outline over the pieces so a sunken piece still shows.
+    gizmos.depth_bias = -1.0;
+
     let orbit = OrbitCamera { focus: Vec3::ZERO, distance: 50.0, yaw: 0.5, pitch: 0.7 };
     let transform = orbit_transform(&orbit);
     commands.spawn((Camera3d::default(), transform, orbit));
@@ -295,6 +340,30 @@ fn setup_persistent(mut commands: Commands, mut materials: ResMut<Assets<Standar
         ..default()
     });
     commands.insert_resource(HighlightMaterial(highlight));
+
+    // Lit (so the shape reads) but strongly emissive (so it stands out on
+    // the grey floor).
+    let ghost = |materials: &mut Assets<StandardMaterial>, r: f32, g: f32, b: f32| {
+        materials.add(StandardMaterial {
+            base_color: Color::srgba(r, g, b, 0.7),
+            emissive: LinearRgba::new(r * 2.0, g * 2.0, b * 2.0, 1.0),
+            alpha_mode: AlphaMode::Blend,
+            perceptual_roughness: 0.5,
+            ..default()
+        })
+    };
+    let ok = ghost(&mut materials, 0.2, 1.0, 0.3);
+    let bad = ghost(&mut materials, 1.0, 0.15, 0.1);
+    commands.spawn((
+        Mesh3d::default(),
+        MeshMaterial3d(ok.clone()),
+        Transform::default(),
+        Visibility::Hidden,
+        // Never let the preview catch the pointer: picks go to what is under it.
+        Pickable::IGNORE,
+        PlacementGhost,
+    ));
+    commands.insert_resource(GhostMaterials { ok, bad });
     commands.insert_resource(StatusMessage(
         "No park loaded. Use File \u{2192} Open Park to start.".into(),
     ));
@@ -349,6 +418,7 @@ fn load_editor_from_disk(paths: &Paths) -> anyhow::Result<Editor> {
         undo: Vec::new(),
         redo: Vec::new(),
         needs_frame: true,
+        version: 0,
     })
 }
 
@@ -555,6 +625,8 @@ fn spawn_park_scene(
         piece_meshes.insert(piece_id as u16, meshes.add(build_piece_mesh(model)));
     }
 
+    commands.insert_resource(PieceMeshes { by_id: piece_meshes.clone(), cube: cube.clone() });
+
     // Build a fast lookup from (piece_id, x, z, layer, rot) to the editor
     // piece index. The scene's non-floor placements come from exactly those
     // pieces, in the order build_park walked the grid; we match by key rather
@@ -597,6 +669,7 @@ fn spawn_park_scene(
                 .clone()
         };
         let mesh_handle = piece_meshes.get(&p.piece_id).cloned().unwrap_or_else(|| cube.clone());
+
         let pos = to_world(p.position);
         let entity = commands
             .spawn((
@@ -730,6 +803,7 @@ fn on_pick(
     brush: Res<Brush>,
     mut editor: Option<ResMut<Editor>>,
     mut reload: ResMut<ReloadRequest>,
+    mut status: ResMut<StatusMessage>,
     q_info: Query<&PieceInfo>,
 ) {
     if event.button != PointerButton::Primary {
@@ -740,34 +814,14 @@ fn on_pick(
     // With a brush armed, a click places a piece instead of selecting.
     if let (Some(piece_id), Some(editor)) = (brush.piece, editor.as_mut()) {
         let Ok(info) = q_info.get(entity) else { return };
-        let Ok(size) = editor.base.size() else { return };
-        let (x, z) = match event.hit.position {
-            Some(hit) => {
-                // Back to game units (y down), then to the cell under the hit.
-                let game = (
-                    (hit.x / SCENE_SCALE).round() as i32,
-                    (-hit.y / SCENE_SCALE).round() as i32,
-                    (hit.z / SCENE_SCALE).round() as i32,
-                );
-                let (cx, cz, _) = cell_at(game, size);
-                (cx, cz)
-            }
-            None => (info.x as i32, info.z as i32),
+        let Some((x, z, layer)) = placement_target(editor, info, event.hit.position) else {
+            return;
         };
-        // On the floor: that layer. On a piece: on top of it if it is solid,
-        // otherwise the next layer up.
-        let layer = if info.is_floor {
-            info.layer as i32
-        } else {
-            let theme = editor.base.theme;
-            let solid = editor.tables.kind(info.piece_id as u8, theme) & KIND_SOLID != 0;
-            let height = editor
-                .shapes
-                .get(&(info.piece_id as u8))
-                .map(|s| s.layers)
-                .unwrap_or(1);
-            info.layer as i32 + if solid { height } else { 1 }
-        };
+        // Like the game's editor, refuse a spot the park would not take.
+        if let Some(problem) = placement_problem(editor, piece_id, (x, z, layer), brush.rotation) {
+            status.0 = format!("Can't place here: {problem}");
+            return;
+        }
         editor.place(piece_id, x, z, layer, brush.rotation);
         selection.sticky_key = Some(PieceKey { x, z, layer });
         selection.current = None;
@@ -777,6 +831,161 @@ fn on_pick(
 
     selection.current = Some(entity);
     selection.dirty = true;
+}
+
+/// The cell and layer a click on `info` at world point `hit` places a piece
+/// in: the cell under the pointer; on the floor that floor's layer, on a solid
+/// piece the layer above its top, on any other piece the next layer up.
+fn placement_target(editor: &Editor, info: &PieceInfo, hit: Option<Vec3>) -> Option<(i32, i32, i32)> {
+    let size = editor.base.size().ok()?;
+    let (x, z) = match hit {
+        Some(hit) => {
+            // Back to game units (y down), then to the cell under the hit.
+            let game = (
+                (hit.x / SCENE_SCALE).round() as i32,
+                (-hit.y / SCENE_SCALE).round() as i32,
+                (hit.z / SCENE_SCALE).round() as i32,
+            );
+            let (cx, cz, _) = cell_at(game, size);
+            (cx, cz)
+        }
+        None => (info.x as i32, info.z as i32),
+    };
+    let layer = if info.is_floor {
+        info.layer as i32
+    } else {
+        let theme = editor.base.theme;
+        let solid = editor.tables.kind(info.piece_id as u8, theme) & KIND_SOLID != 0;
+        let height = editor.shapes.get(&(info.piece_id as u8)).map(|s| s.layers).unwrap_or(1);
+        info.layer as i32 + if solid { height } else { 1 }
+    };
+    Some((x, z, layer))
+}
+
+/// Why the park would refuse `piece_id` at that spot, or `None` if it takes it.
+fn placement_problem(
+    editor: &Editor,
+    piece_id: u8,
+    (x, z, layer): (i32, i32, i32),
+    rotation: u8,
+) -> Option<String> {
+    // Build with the piece added and look for errors that name it.
+    const LABEL: &str = "the new piece";
+    let mut pieces = editor.pieces.clone();
+    pieces.push(ParkPiece::new(piece_id, x, z, layer, rotation).with_label(LABEL));
+    match build_park(&editor.base, &pieces, &editor.tables, &editor.shapes) {
+        Ok(report) => report.errors.into_iter().find(|e| e.contains(LABEL)),
+        Err(e) => Some(e.to_string()),
+    }
+}
+
+/// Show the armed piece where a click would put it: blue if the park would
+/// accept it there, red if not.
+#[allow(clippy::too_many_arguments)]
+fn update_placement_preview(
+    brush: Res<Brush>,
+    focus: Res<UiFocus>,
+    editor: Option<Res<Editor>>,
+    hover: Res<HoverMap>,
+    piece_meshes: Option<Res<PieceMeshes>>,
+    ghost_materials: Res<GhostMaterials>,
+    mut state: ResMut<PreviewState>,
+    mut gizmos: Gizmos,
+    q_info: Query<&PieceInfo>,
+    mut q_ghost: Query<
+        (&mut Mesh3d, &mut MeshMaterial3d<StandardMaterial>, &mut Transform, &mut Visibility),
+        With<PlacementGhost>,
+    >,
+) {
+    let Ok((mut mesh, mut material, mut transform, mut visibility)) = q_ghost.single_mut() else {
+        return;
+    };
+
+    // Closest thing under the mouse, with where the ray hit it.
+    let target = (|| {
+        let piece_id = brush.piece?;
+        let editor = editor.as_deref()?;
+        if focus.pointer {
+            return None;
+        }
+        let hits = hover.get(&PointerId::Mouse)?;
+        let (info, hit) = hits
+            .iter()
+            .filter_map(|(e, h)| q_info.get(*e).ok().map(|i| (i, h)))
+            .min_by(|a, b| a.1.depth.total_cmp(&b.1.depth))?;
+        let (x, z, layer) = placement_target(editor, info, hit.position)?;
+        Some((editor, piece_id, x, z, layer))
+    })();
+
+    let Some((editor, piece_id, x, z, layer)) = target else {
+        *visibility = Visibility::Hidden;
+        state.key = None;
+        state.problem = None;
+        return;
+    };
+
+    let rotation = brush.rotation;
+    let key = (piece_id, x, z, layer, rotation, editor.version);
+    if state.key != Some(key) {
+        state.key = Some(key);
+        let problem = placement_problem(editor, piece_id, (x, z, layer), rotation);
+        state.valid = problem.is_none();
+        state.problem = problem;
+    }
+
+    let Some(shape) = editor.shapes.get(&piece_id).copied() else {
+        *visibility = Visibility::Hidden;
+        return;
+    };
+    let Ok(size) = editor.base.size() else { return };
+    // The cell may be off the grid; position_of still gives a sensible spot.
+    let position = position_of(
+        x.max(0) as u32,
+        z.max(0) as u32,
+        layer.max(0) as u32,
+        rotation,
+        shape,
+        size,
+    );
+    let mut world = to_world(position);
+    // Lift a hair so it does not z-fight with the piece it duplicates.
+    world.y += 0.01;
+    *transform = Transform::from_translation(world)
+        .with_rotation(Quat::from_rotation_y(-(rotation as f32) * std::f32::consts::FRAC_PI_2));
+
+    if let Some(meshes) = piece_meshes.as_deref() {
+        let handle = meshes.by_id.get(&(piece_id as u16)).cloned().unwrap_or_else(|| meshes.cube.clone());
+        if mesh.0 != handle {
+            mesh.0 = handle;
+        }
+    }
+    // Outline the cells the piece covers, at the level it sits on.
+    let (w, d) = shape.footprint(rotation);
+    let (width, depth) = (size.0 as i32, size.1 as i32);
+    let corner = |cx: i32, cz: i32| {
+        Vec3::new(
+            ((cx - width / 2) * CELL_SIZE) as f32 * SCENE_SCALE,
+            (layer * LAYER_HEIGHT) as f32 * SCENE_SCALE + 0.02,
+            ((depth / 2 - cz) * CELL_SIZE) as f32 * SCENE_SCALE,
+        )
+    };
+    let outline = if state.valid { Color::srgb(0.2, 1.0, 0.3) } else { Color::srgb(1.0, 0.15, 0.1) };
+    gizmos.linestrip(
+        [
+            corner(x, z),
+            corner(x + w, z),
+            corner(x + w, z + d),
+            corner(x, z + d),
+            corner(x, z),
+        ],
+        outline,
+    );
+
+    let wanted = if state.valid { &ghost_materials.ok } else { &ghost_materials.bad };
+    if material.0 != *wanted {
+        material.0 = wanted.clone();
+    }
+    *visibility = Visibility::Visible;
 }
 
 fn apply_selection_highlight(
@@ -1201,6 +1410,7 @@ fn palette_panel(
     editor: Option<Res<Editor>>,
     mut brush: ResMut<Brush>,
     mut focus: ResMut<UiFocus>,
+    preview: Res<PreviewState>,
 ) {
     let Ok(ctx) = contexts.ctx_mut() else { return };
     egui::SidePanel::right("palette")
@@ -1216,6 +1426,9 @@ fn palette_panel(
                     let name = editor.tables.name(id, editor.base.theme);
                     ui.label(format!("Placing: {name}"));
                     ui.label(format!("Rotation: {} quarter turn(s) (R)", brush.rotation));
+                    if let Some(problem) = &preview.problem {
+                        ui.colored_label(egui::Color32::LIGHT_RED, format!("Can't place here: {problem}"));
+                    }
                     if ui.button("Stop placing (Esc)").clicked() {
                         brush.piece = None;
                     }
