@@ -5,13 +5,15 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::Context;
+use bevy::asset::RenderAssetUsages;
 use bevy::input::mouse::{MouseMotion, MouseWheel};
+use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts, EguiPlugin, EguiPrimaryContextPass};
 use clap::Parser;
 
 use parked_core::{layout, PieceShape, Placement};
-use parked_data::psx::read_psx_model_bboxes_from_path;
+use parked_data::psx::{PsxLibrary, PsxModel};
 use parked_data::PieceTables;
 use parked_prk::{Park, CELL_SIZE, LAYER_HEIGHT};
 
@@ -38,10 +40,11 @@ struct Cli {
 }
 
 /// Resolved park + placements, or a load error to surface in the UI.
-#[derive(Resource, Debug, Default)]
+#[derive(Resource, Default)]
 struct LoadState {
     message: String,
     placements: Vec<Placement>,
+    library: Option<PsxLibrary>,
     park_name: Option<String>,
     park_size: Option<(u32, u32)>,
     theme: Option<u32>,
@@ -68,18 +71,18 @@ fn try_load(cli: &Cli) -> anyhow::Result<LoadState> {
         .clone()
         .or_else(|| prk_path.parent().map(PathBuf::from))
         .context("no --data-dir and --prk has no parent directory")?;
-    let library = data_dir.join(format!("SKED{}.PSX", park.theme + 1));
-    let bboxes = read_psx_model_bboxes_from_path(&library)
-        .with_context(|| format!("reading {}", library.display()))?;
+    let library_path = data_dir.join(format!("SKED{}.PSX", park.theme + 1));
+    let library = PsxLibrary::from_path(&library_path)
+        .with_context(|| format!("reading {}", library_path.display()))?;
 
     // Build the shapes map: piece id (model index) -> PieceShape.
     let mut shapes: HashMap<u8, PieceShape> = HashMap::new();
-    for (piece_id, bbox) in bboxes.iter().enumerate() {
+    for (piece_id, model) in library.models.iter().enumerate() {
         if piece_id > u8::MAX as usize {
             break;
         }
         let kind = tables.kind(piece_id as u8, park.theme);
-        shapes.insert(piece_id as u8, PieceShape::from_bbox(*bbox, kind));
+        shapes.insert(piece_id as u8, PieceShape::from_bbox(model.bbox, kind));
     }
 
     let placements = layout(&park, &tables, &shapes, true).context("running park layout")?;
@@ -96,6 +99,7 @@ fn try_load(cli: &Cli) -> anyhow::Result<LoadState> {
         park_size: size,
         theme: Some(park.theme),
         placements,
+        library: Some(library),
     })
 }
 
@@ -127,6 +131,41 @@ fn to_world((x, y, z): (i32, i32, i32)) -> Vec3 {
     Vec3::new(x as f32 * SCENE_SCALE, -(y as f32) * SCENE_SCALE, z as f32 * SCENE_SCALE)
 }
 
+/// Build a Bevy mesh from a PSX model. Vertices are moved from game units
+/// (y-down) to world units (y-up); triangle winding is reversed to
+/// compensate for the axis flip. Normals are computed per face (flat).
+fn build_piece_mesh(model: &PsxModel) -> Mesh {
+    let positions: Vec<[f32; 3]> = model
+        .vertices
+        .iter()
+        .map(|v| {
+            [
+                v[0] as f32 * SCENE_SCALE,
+                -(v[1] as f32) * SCENE_SCALE,
+                v[2] as f32 * SCENE_SCALE,
+            ]
+        })
+        .collect();
+    let mut indices: Vec<u32> = Vec::with_capacity(model.triangles.len() * 3);
+    for tri in &model.triangles {
+        // Reverse winding to keep front-faces visible after the y flip.
+        indices.push(tri[0]);
+        indices.push(tri[2]);
+        indices.push(tri[1]);
+    }
+    // Flat normals require per-triangle vertex copies; duplicate on-the-fly.
+    let mut flat_positions: Vec<[f32; 3]> = Vec::with_capacity(indices.len());
+    for &i in &indices {
+        flat_positions.push(positions[i as usize]);
+    }
+    let uvs: Vec<[f32; 2]> = vec![[0.0, 0.0]; flat_positions.len()];
+    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, flat_positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+        .with_inserted_indices(Indices::U32((0..indices.len() as u32).collect()))
+        .with_computed_flat_normals()
+}
+
 #[derive(Component)]
 struct OrbitCamera {
     focus: Vec3,
@@ -147,7 +186,22 @@ fn setup_scene(
         CELL_SIZE as f32 * SCENE_SCALE * 0.95,
     ));
 
-    // Pre-build a small palette so each piece_id gets a consistent colour.
+    // Pre-build mesh handles per piece id.
+    let mut piece_meshes: HashMap<u16, Handle<Mesh>> = HashMap::new();
+    if let Some(library) = &state.library {
+        for (piece_id, model) in library.models.iter().enumerate() {
+            if piece_id > u16::MAX as usize {
+                break;
+            }
+            if model.triangles.is_empty() {
+                continue;
+            }
+            let mesh = build_piece_mesh(model);
+            piece_meshes.insert(piece_id as u16, meshes.add(mesh));
+        }
+    }
+
+    // Per-piece colour palette; floor pieces share a neutral material.
     let mut palette: HashMap<u16, Handle<StandardMaterial>> = HashMap::new();
     let floor_mat = materials.add(StandardMaterial {
         base_color: Color::srgb(0.45, 0.45, 0.48),
@@ -171,9 +225,10 @@ fn setup_scene(
                 })
                 .clone()
         };
+        let mesh_handle = piece_meshes.get(&p.piece_id).cloned().unwrap_or_else(|| cube.clone());
         let pos = to_world(p.position);
         commands.spawn((
-            Mesh3d(cube.clone()),
+            Mesh3d(mesh_handle),
             MeshMaterial3d(material),
             Transform::from_translation(pos)
                 .with_rotation(Quat::from_rotation_y(-(p.rotation as f32) * std::f32::consts::FRAC_PI_2)),
