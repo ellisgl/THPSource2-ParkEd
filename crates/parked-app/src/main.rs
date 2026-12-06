@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use anyhow::Context;
 use bevy::asset::RenderAssetUsages;
 use bevy::input::mouse::{MouseMotion, MouseWheel};
-use bevy::mesh::{Indices, PrimitiveTopology};
+use bevy::mesh::PrimitiveTopology;
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts, EguiPlugin, EguiPrimaryContextPass};
 use clap::Parser;
@@ -104,7 +104,6 @@ fn try_load(cli: &Cli) -> anyhow::Result<LoadState> {
 }
 
 fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::try_init().ok();
     let cli = Cli::parse();
     let state = match try_load(&cli) {
         Ok(s) => s,
@@ -146,23 +145,18 @@ fn build_piece_mesh(model: &PsxModel) -> Mesh {
             ]
         })
         .collect();
-    let mut indices: Vec<u32> = Vec::with_capacity(model.triangles.len() * 3);
+    // Flat normals require per-triangle vertex copies — duplicate on-the-fly
+    // with reversed winding to keep front-faces visible after the y flip.
+    let mut flat_positions: Vec<[f32; 3]> = Vec::with_capacity(model.triangles.len() * 3);
     for tri in &model.triangles {
-        // Reverse winding to keep front-faces visible after the y flip.
-        indices.push(tri[0]);
-        indices.push(tri[2]);
-        indices.push(tri[1]);
-    }
-    // Flat normals require per-triangle vertex copies; duplicate on-the-fly.
-    let mut flat_positions: Vec<[f32; 3]> = Vec::with_capacity(indices.len());
-    for &i in &indices {
-        flat_positions.push(positions[i as usize]);
+        flat_positions.push(positions[tri[0] as usize]);
+        flat_positions.push(positions[tri[2] as usize]);
+        flat_positions.push(positions[tri[1] as usize]);
     }
     let uvs: Vec<[f32; 2]> = vec![[0.0, 0.0]; flat_positions.len()];
     Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, flat_positions)
         .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
-        .with_inserted_indices(Indices::U32((0..indices.len() as u32).collect()))
         .with_computed_flat_normals()
 }
 
