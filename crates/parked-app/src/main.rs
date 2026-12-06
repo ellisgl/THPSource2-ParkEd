@@ -65,6 +65,7 @@ fn main() -> anyhow::Result<()> {
         .init_resource::<UiFocus>()
         .init_resource::<PreviewState>()
         .init_resource::<ViewMode>()
+        .init_resource::<NewParkDialog>()
         .add_plugins(DefaultPlugins)
         .add_plugins(MeshPickingPlugin)
         .add_plugins(EguiPlugin::default())
@@ -156,6 +157,8 @@ enum ReloadRequest {
     FromDisk,
     /// Re-render from the current [`Editor`] contents.
     FromEditor,
+    /// Start an empty, unsaved park.
+    New { theme: u32, version: u32 },
 }
 
 /// The full editable park model, derived from a loaded `.prk`.
@@ -171,7 +174,8 @@ struct Editor {
     texture_note: Option<String>,
     pieces: Vec<ParkPiece>,
     dirty: bool,
-    source: PathBuf,
+    /// Where the park is saved; `None` for a new park not saved yet.
+    source: Option<PathBuf>,
     /// Latest build report, for the info panel.
     last_report: Option<BuildReport>,
     /// Pieces the user can place in this theme: `(piece_id, name)`.
@@ -186,6 +190,15 @@ struct Editor {
 }
 
 impl Editor {
+    /// The park's file name, or "Untitled" before its first save.
+    fn display_name(&self) -> String {
+        self.source
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled".into())
+    }
+
     /// Record the current pieces before an edit.
     fn checkpoint(&mut self) {
         self.undo.push(self.pieces.clone());
@@ -239,6 +252,14 @@ struct PieceMeshes {
     cube: Handle<Mesh>,
     /// One material over the theme's texture atlas; `None` without textures.
     textured: Option<Handle<StandardMaterial>>,
+}
+
+/// State of the File > New Park window.
+#[derive(Resource, Default)]
+struct NewParkDialog {
+    open: bool,
+    theme: u32,
+    version: u32,
 }
 
 /// How the park is drawn.
@@ -403,16 +424,27 @@ fn request_initial_load(paths: Res<Paths>, mut reload: ResMut<ReloadRequest>) {
 
 fn load_editor_from_disk(paths: &Paths) -> anyhow::Result<Editor> {
     let prk_path = paths.prk.as_ref().context("no park (.prk) chosen")?;
-    let exe_path = paths.exe.as_ref().context("no THawk2.exe chosen")?;
-
     let park_bytes =
         std::fs::read(prk_path).with_context(|| format!("reading {}", prk_path.display()))?;
     let park = Park::from_bytes(&park_bytes).context("parsing the .prk")?;
+    editor_for_park(park, Some(prk_path.clone()), paths)
+}
+
+/// An empty park of the given theme and size.
+fn new_editor(theme: u32, version: u32, paths: &Paths) -> anyhow::Result<Editor> {
+    let park = Park::new_empty(version, theme).context("creating the park")?;
+    editor_for_park(park, None, paths)
+}
+
+/// Load the piece tables, models and textures `park` needs and wrap it all
+/// in an [`Editor`].
+fn editor_for_park(park: Park, source: Option<PathBuf>, paths: &Paths) -> anyhow::Result<Editor> {
+    let exe_path = paths.exe.as_ref().context("no THawk2.exe chosen (File \u{2192} Set THawk2.exe)")?;
     let tables = PieceTables::from_exe(exe_path).context("loading piece tables")?;
 
     let data_dir = paths
         .effective_data_dir()
-        .context("no data folder (and park file has no parent)")?;
+        .context("no data folder chosen (File \u{2192} Set Data Folder)")?;
     let library_path = data_dir.join(format!("SKED{}.PSX", park.theme + 1));
     let library = PsxLibrary::from_path(&library_path)
         .with_context(|| format!("reading {}", library_path.display()))?;
@@ -444,7 +476,7 @@ fn load_editor_from_disk(paths: &Paths) -> anyhow::Result<Editor> {
         texture_note,
         pieces,
         dirty: false,
-        source: prk_path.clone(),
+        source,
         last_report: None,
         palette,
         undo: Vec::new(),
@@ -542,7 +574,10 @@ fn handle_reload(
     let request = std::mem::take(&mut *reload);
     match request {
         ReloadRequest::None => (),
-        ReloadRequest::FromDisk => match load_editor_from_disk(&paths) {
+        request @ (ReloadRequest::FromDisk | ReloadRequest::New { .. }) => match match request {
+            ReloadRequest::New { theme, version } => new_editor(theme, version, &paths),
+            _ => load_editor_from_disk(&paths),
+        } {
             Ok(new_editor) => {
                 commands.insert_resource(new_editor);
                 // The new park may have another theme: rebuild the meshes.
@@ -599,7 +634,7 @@ fn handle_reload(
             let dirty_mark = if editor.dirty { " *" } else { "" };
             status.0 = format!(
                 "{}{dirty_mark}: {} placements, {} errors",
-                editor.source.file_name().unwrap_or_default().to_string_lossy(),
+                editor.display_name(),
                 placements.len(),
                 build_errors.len(),
             );
@@ -1375,11 +1410,17 @@ fn menu_bar(
     mut editor: Option<ResMut<Editor>>,
     mut status: ResMut<StatusMessage>,
     mut view: ResMut<ViewMode>,
+    mut new_park: ResMut<NewParkDialog>,
 ) {
     let Ok(ctx) = contexts.ctx_mut() else { return };
+    new_park_window(ctx, &mut new_park, editor.as_deref(), &paths, &mut reload);
     egui::TopBottomPanel::top("menu").show(ctx, |ui| {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
+                if ui.button("New Park...").clicked() {
+                    new_park.open = true;
+                    ui.close();
+                }
                 if ui.button("Open Park (.prk)...").clicked() {
                     if let Some(p) = rfd::FileDialog::new()
                         .add_filter("THPS2 Custom Park", &["prk", "PRK"])
@@ -1408,44 +1449,39 @@ fn menu_bar(
                     ui.close();
                 }
                 ui.separator();
-                let can_reload = paths.prk.is_some() && paths.exe.is_some();
+                // Throw away unsaved edits and read the park's file again.
+                let saved = editor.as_deref().and_then(|e| e.source.clone());
                 if ui
-                    .add_enabled(can_reload, egui::Button::new("Reload"))
+                    .add_enabled(saved.is_some(), egui::Button::new("Revert to Saved"))
                     .clicked()
                 {
+                    paths.prk = saved;
                     *reload = ReloadRequest::FromDisk;
                     ui.close();
                 }
                 let can_save = editor.is_some();
-                if ui
-                    .add_enabled(can_save, egui::Button::new("Save"))
-                    .clicked()
-                {
+                let save = ui.add_enabled(can_save, egui::Button::new("Save")).clicked();
+                let save_as = ui.add_enabled(can_save, egui::Button::new("Save As...")).clicked();
+                if save || save_as {
                     if let Some(ref mut editor) = editor {
-                        match save_editor(editor) {
-                            Ok(()) => {
-                                status.0 =
-                                    format!("Saved {}", editor.source.display());
-                            }
-                            Err(e) => status.0 = format!("save error: {e:#}"),
-                        }
-                    }
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(can_save, egui::Button::new("Save As..."))
-                    .clicked()
-                {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("THPS2 Custom Park", &["prk", "PRK"])
-                        .save_file()
-                    {
-                        if let Some(ref mut editor) = editor {
-                            editor.source = path;
-                            match save_editor(editor) {
+                        // A new park has no file yet: Save asks for one too.
+                        let target = if save_as || editor.source.is_none() {
+                            rfd::FileDialog::new()
+                                .add_filter("THPS2 Custom Park", &["prk", "PRK"])
+                                .set_file_name(with_prk_extension(editor.display_name().into())
+                                    .to_string_lossy())
+                                .save_file()
+                                .map(with_prk_extension)
+                        } else {
+                            editor.source.clone()
+                        };
+                        if let Some(path) = target {
+                            match save_editor(editor, &path) {
                                 Ok(()) => {
-                                    status.0 =
-                                        format!("Saved {}", editor.source.display());
+                                    status.0 = format!("Saved {}", path.display());
+                                    editor.source = Some(path.clone());
+                                    // Remember it for next time.
+                                    paths.prk = Some(path);
                                 }
                                 Err(e) => status.0 = format!("save error: {e:#}"),
                             }
@@ -1491,15 +1527,27 @@ fn menu_bar(
     });
 }
 
-fn save_editor(editor: &mut Editor) -> anyhow::Result<()> {
+/// The game lists parks by their `.PRK` extension; add it when the name
+/// typed in the save dialog has none.
+fn with_prk_extension(path: PathBuf) -> PathBuf {
+    let has = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("prk"));
+    if has {
+        path
+    } else {
+        let mut name = path.into_os_string();
+        name.push(".PRK");
+        PathBuf::from(name)
+    }
+}
+
+fn save_editor(editor: &mut Editor, path: &std::path::Path) -> anyhow::Result<()> {
     let report = build_park(&editor.base, &editor.pieces, &editor.tables, &editor.shapes)
         .context("rebuilding park")?;
     if !report.errors.is_empty() {
         anyhow::bail!("cannot save: {} error(s): {}", report.errors.len(), report.errors.join("; "));
     }
     let bytes = report.park.to_bytes().context("serialising park")?;
-    std::fs::write(&editor.source, &bytes)
-        .with_context(|| format!("writing {}", editor.source.display()))?;
+    std::fs::write(path, &bytes).with_context(|| format!("writing {}", path.display()))?;
     editor.base = report.park.clone();
     editor.last_report = Some(report);
     editor.dirty = false;
@@ -1523,11 +1571,7 @@ fn info_panel(
             if let Some(editor) = editor.as_deref() {
                 ui.label(format!(
                     "Park: {}{}",
-                    editor
-                        .source
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy(),
+                    editor.display_name(),
                     if editor.dirty { " *" } else { "" }
                 ));
                 let n = parked_prk::THEME_NAMES
@@ -1711,11 +1755,95 @@ fn dev_screenshot(
     }
 }
 
+/// The File > New Park window: pick a theme and a size.
+fn new_park_window(
+    ctx: &egui::Context,
+    dialog: &mut NewParkDialog,
+    editor: Option<&Editor>,
+    paths: &Paths,
+    reload: &mut ReloadRequest,
+) {
+    if !dialog.open {
+        return;
+    }
+    let mut open = true;
+    let mut create = false;
+    let mut cancel = false;
+    egui::Window::new("New Park")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            egui::Grid::new("new_park").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                ui.label("Theme:");
+                egui::ComboBox::from_id_salt("theme")
+                    .selected_text(parked_prk::THEME_NAMES[dialog.theme as usize])
+                    .show_ui(ui, |ui| {
+                        for (i, name) in parked_prk::THEME_NAMES.iter().enumerate() {
+                            ui.selectable_value(&mut dialog.theme, i as u32, *name);
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("Size:");
+                let label = |v: u32| {
+                    parked_prk::park_size(v)
+                        .map(|(w, d)| format!("{w} x {d}"))
+                        .unwrap_or_default()
+                };
+                egui::ComboBox::from_id_salt("size")
+                    .selected_text(label(dialog.version))
+                    .show_ui(ui, |ui| {
+                        let mut v = 0;
+                        while parked_prk::park_size(v).is_some() {
+                            ui.selectable_value(&mut dialog.version, v, label(v));
+                            v += 1;
+                        }
+                    });
+                ui.end_row();
+            });
+
+            if paths.exe.is_none() {
+                ui.colored_label(
+                    egui::Color32::YELLOW,
+                    "Set THawk2.exe first (File \u{2192} Set THawk2.exe).",
+                );
+            }
+            if let Some(editor) = editor.filter(|e| e.dirty) {
+                ui.colored_label(
+                    egui::Color32::YELLOW,
+                    format!("Unsaved changes to {} will be lost.", editor.display_name()),
+                );
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                create = ui
+                    .add_enabled(paths.exe.is_some(), egui::Button::new("Create"))
+                    .clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+    if create {
+        *reload = ReloadRequest::New { theme: dialog.theme, version: dialog.version };
+    }
+    dialog.open = open && !create && !cancel;
+}
+
 #[cfg(test)]
 mod tests {
     use super::view_to_cell_step;
     use bevy::math::Vec2;
     use std::f32::consts::FRAC_PI_2;
+
+    #[test]
+    fn save_names_get_the_prk_extension() {
+        use super::with_prk_extension;
+        use std::path::PathBuf;
+        assert_eq!(with_prk_extension("a/mine3".into()), PathBuf::from("a/mine3.PRK"));
+        assert_eq!(with_prk_extension("a/mine.prk".into()), PathBuf::from("a/mine.prk"));
+        assert_eq!(with_prk_extension("a/my.park".into()), PathBuf::from("a/my.park.PRK"));
+    }
 
     #[test]
     fn arrows_follow_the_view() {
