@@ -16,8 +16,14 @@
 //!   tinted, since every face of the game's own pieces is textured. The base
 //!   colour and vertex colours shade the face (the game takes one colour a
 //!   face: their average).
-//! - **Surfaces.** Tags in a material's name set the faces' collision:
-//!   `[vert]`, `[wallride]`, `[noskate]`, `[nocollide]`, `[invisible]`.
+//! - **Surfaces.** As the game's own pieces: a face steeper than 60 degrees
+//!   is a wall (the skater meets it side on and can wall ride it), a face
+//!   that points down is not ground, and every other face is ground, ridden
+//!   at any angle. Tags in a material's name change that for its faces:
+//!   `[wall]` and `[floor]` (a wall or ground whatever their angle),
+//!   `[vert]` (ground the skater takes off from straight up, as the top of a
+//!   quarter pipe), `[nowallride]` (walls without the wall ride),
+//!   `[wallride]`, `[noskate]`, `[nocollide]` and `[invisible]` (not drawn).
 //!
 //! Faces are triangles: Blender's quads and polygons arrive split.
 
@@ -199,24 +205,67 @@ fn srgb(v: f32) -> f64 {
     if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
 }
 
-/// Surface flags and invisibility from the tags in a material's name.
-fn material_tags(name: &str) -> (u16, bool) {
+/// What a material's name asks of its faces.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Tags {
+    /// Flags added to every face.
+    flags: u16,
+    invisible: bool,
+    /// `Some(true)`: walls, `Some(false)`: ground, `None`: by their angle.
+    wall: Option<bool>,
+    no_wallride: bool,
+}
+
+/// The tags in a material's name.
+fn material_tags(name: &str) -> Tags {
     let name = name.to_lowercase();
-    let mut flags = 0;
     let tag = |t: &str| name.contains(&format!("[{t}]"));
+    let mut tags = Tags { invisible: tag("invisible"), no_wallride: tag("nowallride"), ..Default::default() };
     if tag("vert") {
-        flags |= surface::VERT;
+        tags.flags |= surface::VERT;
+        tags.wall = Some(false);
+    }
+    if tag("floor") {
+        tags.wall = Some(false);
+    }
+    if tag("wall") {
+        tags.wall = Some(true);
     }
     if tag("wallride") {
-        flags |= surface::WALLRIDE;
+        tags.flags |= surface::WALLRIDE;
     }
     if tag("noskate") {
-        flags |= surface::NOT_SKATEABLE;
+        tags.flags |= surface::NOT_SKATEABLE;
     }
     if tag("nocollide") {
-        flags |= surface::NON_COLLIDABLE;
+        tags.flags |= surface::NON_COLLIDABLE;
     }
-    (flags, tag("invisible"))
+    tags
+}
+
+/// A face is a wall when its normal is within 30 degrees of level (steeper
+/// than 60 degrees), as the retail pieces' upright faces.
+const WALL_NORMAL_Y: f64 = 0.5;
+
+/// The surface flags of a face (game points: y down, front faces' corners
+/// in the game's order) with the material's tags.
+fn face_surface(points: &[[f64; 3]], tags: Tags) -> u16 {
+    let a = [points[1][0] - points[0][0], points[1][1] - points[0][1], points[1][2] - points[0][2]];
+    let b = [points[2][0] - points[0][0], points[2][1] - points[0][1], points[2][2] - points[0][2]];
+    let n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    // y is down, and the corners of a front face turn so that this normal
+    // points into the piece: its y is negative on a face that points down.
+    let up = if length > 0.0 { n[1] / length } else { 0.0 }; // 1: the face points straight up
+    let mut flags = tags.flags;
+    match tags.wall {
+        Some(true) => flags |= surface::NOT_SKATEABLE | if tags.no_wallride { 0 } else { surface::WALLRIDE },
+        Some(false) => {}
+        None if up.abs() < WALL_NORMAL_Y => flags |= surface::NOT_SKATEABLE | if tags.no_wallride { 0 } else { surface::WALLRIDE },
+        None if up < 0.0 => flags |= surface::NOT_SKATEABLE,
+        None => {}
+    }
+    flags
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -246,7 +295,7 @@ fn collect(
             let colours: Option<Vec<[f32; 4]>> = reader.read_colors(0).map(|c| c.into_rgba_f32().collect());
 
             let material = primitive.material();
-            let (surface_flags, invisible) = material_tags(material.name().unwrap_or(""));
+            let tags = material_tags(material.name().unwrap_or(""));
             let pbr = material.pbr_metallic_roughness();
             let factor = pbr.base_color_factor();
             let (texture, uvs) = match pbr.base_color_texture() {
@@ -277,6 +326,7 @@ fn collect(
                 if is_degenerate(&points) {
                     continue;
                 }
+                let surface = face_surface(&points, tags);
                 let (checksum, w, h) = texture;
                 let texels = face_texels(&corners, uvs.as_deref(), w, h, warnings, piece);
                 // The game shades a textured face by colour/128: white is 128.
@@ -292,8 +342,8 @@ fn collect(
                     points,
                     texture: Some((checksum, texels)),
                     colors: Some(shade),
-                    surface: surface_flags,
-                    invisible,
+                    surface,
+                    invisible: tags.invisible,
                 });
             }
         }

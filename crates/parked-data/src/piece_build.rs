@@ -51,14 +51,28 @@ const OPAQUE_BLACK: u16 = 0x0421;
 /// Space between new pieces' objects in the library's showroom, in game units.
 const SHOWROOM_SPACING: i32 = 2048;
 
-/// Surface flags of a face: what the skater does with it.
+/// Surface flags of a face: what the skater does with it. The game copies
+/// them from the piece's faces into the park's (the generator only swaps the
+/// terrain class, bits 9-12, for the theme's) and its collision reads them
+/// (THPSource2: `collision_reference.hpp` `decode_face_flags`, and the
+/// take-off's vert test in `skater_ollie.cpp`).
+///
+/// The retail pieces give their upright faces `NOT_SKATEABLE | WALLRIDE`
+/// (0x0110) and their ground, slopes and ramps none of these: a face
+/// without `NOT_SKATEABLE` is ground the skater rides on, at any angle.
 pub mod surface {
-    /// No collision (without [`TRIGGER`]).
+    /// No collision (the retail pieces' invisible helper faces).
     pub const NON_COLLIDABLE: u16 = 0x0001;
     pub const TRIGGER: u16 = 0x0002;
+    /// A wall ride can start on it.
     pub const WALLRIDE: u16 = 0x0010;
-    pub const VERT: u16 = 0x0040;
+    /// Vert: the skater takes off from it straight up and comes back down
+    /// onto it (the steep top of the retail quarter pipes' curves).
+    pub const VERT: u16 = 0x0020;
+    /// Not ground: the skater meets it as a wall.
     pub const NOT_SKATEABLE: u16 = 0x0100;
+    /// What the retail pieces give their upright faces.
+    pub const WALL: u16 = NOT_SKATEABLE | WALLRIDE;
 }
 
 /// One face of a new piece.
@@ -532,7 +546,7 @@ mod tests {
         let side = |a: [f64; 2], b: [f64; 2]| PieceFace {
             points: vec![[a[0], 0.0, a[1]], [b[0], 0.0, b[1]], [b[0], top, b[1]], [a[0], top, a[1]]],
             colors: Some(vec![[200, 100, 50]; 4]),
-            surface: surface::WALLRIDE,
+            surface: surface::WALL,
             ..Default::default()
         };
         Piece {
@@ -621,7 +635,7 @@ mod tests {
         let side = &m.faces[1];
         assert_eq!(side.flags, 0x1000);
         assert_eq!(side.shade, [200, 100, 50, 0x28]);
-        assert_eq!(side.surface_flags, surface::WALLRIDE);
+        assert_eq!(side.surface_flags, surface::WALL);
     }
 
     #[test]

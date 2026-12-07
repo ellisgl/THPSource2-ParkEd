@@ -234,10 +234,46 @@ fn materials_give_textures_shades_and_surfaces() {
 
 #[test]
 fn tags_in_material_names() {
-    assert_eq!(material_tags("Wall [WallRide]"), (surface::WALLRIDE, false));
-    assert_eq!(material_tags("rail [noskate] [nocollide]"), (surface::NOT_SKATEABLE | surface::NON_COLLIDABLE, false));
-    assert_eq!(material_tags("blocker [invisible]"), (0, true));
-    assert_eq!(material_tags("vertical"), (0, false));
+    let t = material_tags("Wall [WallRide]");
+    assert_eq!((t.flags, t.wall, t.invisible), (surface::WALLRIDE, None, false));
+    let t = material_tags("rail [noskate] [nocollide]");
+    assert_eq!(t.flags, surface::NOT_SKATEABLE | surface::NON_COLLIDABLE);
+    assert!(material_tags("blocker [invisible]").invisible);
+    assert_eq!(material_tags("vertical"), Tags::default());
+    let t = material_tags("QP top [vert]");
+    assert_eq!((t.flags, t.wall), (surface::VERT, Some(false)));
+    assert_eq!(material_tags("ledge [wall] [nowallride]").wall, Some(true));
+    assert!(material_tags("ledge [wall] [nowallride]").no_wallride);
+    assert_eq!(material_tags("steep bank [floor]").wall, Some(false));
+}
+
+/// Faces as the game's pieces have them: upright ones are walls, those that
+/// point down are not ground, the rest (slopes too) are ground.
+#[test]
+fn surfaces_follow_the_faces_angle() {
+    // Game points (y down), corners in a front face's order, as `collect`
+    // makes them from a glTF triangle.
+    let tri = |p: [[f64; 3]; 3]| p.to_vec();
+    let to_game = |p: [f64; 3]| [p[0] * 100.0, -p[1] * 100.0, p[2] * 100.0];
+    // glTF counter-clockwise triangles seen from outside: a floor facing up,
+    // a wall facing +z, a ceiling facing down, a 45-degree slope facing up
+    // and +z.
+    let gl = |p: [[f64; 3]; 3]| tri(p.map(to_game));
+    let floor = gl([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]]);
+    let wall = gl([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+    let ceiling = gl([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]);
+    let slope = gl([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, -1.0]]);
+    let none = Tags::default();
+    assert_eq!(face_surface(&floor, none), 0);
+    assert_eq!(face_surface(&wall, none), surface::WALL);
+    assert_eq!(face_surface(&ceiling, none), surface::NOT_SKATEABLE);
+    assert_eq!(face_surface(&slope, none), 0);
+    // the tags win over the angle
+    assert_eq!(face_surface(&wall, material_tags("[floor]")), 0);
+    assert_eq!(face_surface(&wall, material_tags("[vert]")), surface::VERT);
+    assert_eq!(face_surface(&floor, material_tags("[wall]")), surface::WALL);
+    assert_eq!(face_surface(&wall, material_tags("[nowallride]")), surface::NOT_SKATEABLE);
+    assert_eq!(face_surface(&floor, material_tags("[nocollide]")), surface::NON_COLLIDABLE);
 }
 
 #[test]

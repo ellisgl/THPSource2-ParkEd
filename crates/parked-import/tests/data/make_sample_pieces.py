@@ -52,9 +52,10 @@ box_f = [(0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (
 img = checker("parked_checker", 32, (0.8, 0.2, 0.1, 1), (0.9, 0.9, 0.9, 1))
 piece("Block", box_v, box_f, material("Block", img), (0, 0, 0))
 
-# A wedge rising toward +Y (Blender's back): its slope is vert.
+# A wedge rising toward +Y (Blender's back): a kicker. Its slope is ground and its upright back a wall
+# (by their angles, as the retail kicker); the bottom points down and is not ground.
 kick_v = [(-w, -w, 0), (w, -w, 0), (w, w, 0), (-w, w, 0), (w, w, h), (-w, w, h)]
 kick_f = [(0, 3, 2, 1), (0, 1, 4, 5), (1, 2, 4), (2, 3, 5, 4), (3, 0, 5)]
-piece("Kicker", kick_v, kick_f, material("Kicker [vert]", None, (0.2, 0.4, 0.8, 1)), (6, 0, 0))
+piece("Kicker", kick_v, kick_f, material("Kicker", None, (0.2, 0.4, 0.8, 1)), (6, 0, 0))
 
 bpy.ops.export_scene.gltf(filepath=out, export_format="GLB")

@@ -1,7 +1,7 @@
 //! A real Blender export (`tests/data/sample_pieces.glb`, from Blender 5.3
 //! with its default glTF settings): a block one cell wide and one layer tall,
-//! with a packed checker texture, and a kicker whose slope is tagged `[vert]`,
-//! placed 6 m to the side.
+//! with a packed checker texture, and an untagged kicker placed 6 m to the
+//! side.
 
 use std::path::Path;
 
@@ -58,14 +58,39 @@ fn the_block_fills_one_cell_and_one_layer() {
 }
 
 #[test]
-fn the_kicker_stays_at_its_own_origin_and_its_slope_is_vert() {
+fn the_kicker_stays_at_its_own_origin() {
     let import = sample();
     let kicker = &import.pieces[1];
     let model = build_model(kicker, &mut Vec::new()).unwrap();
     // It stands 6 m to the side in Blender; as a piece it is centred.
     assert_eq!(model.bounds, [170, -170, 0, -170, 170, -170]);
     assert!(all_faces_outward(&model), "faces point into the kicker");
-    assert!(kicker.faces.iter().all(|f| f.surface == surface::VERT));
+}
+
+/// The faces' surfaces by their direction, as the retail pieces': the tops
+/// and the kicker's slope are ground, the upright sides walls, the bottoms
+/// not ground. (The game's normals: y is down, 4096 is 1.)
+#[test]
+fn surfaces_are_the_retail_pieces_kinds() {
+    let import = sample();
+    for (piece, ups, walls) in [(0, 2, 8), (1, 2, 4)] {
+        let model = build_model(&import.pieces[piece], &mut Vec::new()).unwrap();
+        let (mut up, mut wall) = (0, 0);
+        for face in &model.faces {
+            let ny = model.normals[face.normal_index as usize][1];
+            let expected = if ny < -2048 {
+                up += 1;
+                0
+            } else if ny > 2048 {
+                surface::NOT_SKATEABLE
+            } else {
+                wall += 1;
+                surface::WALL
+            };
+            assert_eq!(face.surface_flags, expected, "piece {piece}, a face with normal y {ny}");
+        }
+        assert_eq!((up, wall), (ups, walls), "piece {piece}: ground and wall faces");
+    }
 }
 
 #[test]
