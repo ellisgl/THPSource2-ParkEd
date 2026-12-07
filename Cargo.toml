@@ -4,6 +4,7 @@ members = [
     "crates/parked-prk",
     "crates/parked-data",
     "crates/parked-core",
+    "crates/parked-import",
     "crates/parked-cli",
     "crates/parked-app",
 ]
