@@ -6,6 +6,7 @@
 
 use thiserror::Error;
 
+pub mod custom_pieces;
 pub mod gaps;
 pub mod pe;
 pub mod piece_build;
@@ -14,6 +15,7 @@ pub mod psx;
 pub mod psx_file;
 pub mod texlib;
 
+pub use custom_pieces::{CustomPiece, CustomPieceTable};
 pub use gaps::GapTables;
 pub use pe::PeImage;
 pub use pieces::{PieceRecord, PieceTables, EXE_LISTED_PIECES, EXE_PIECE_RECORDS, EXE_RECORD_BYTES};
