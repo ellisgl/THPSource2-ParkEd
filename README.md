@@ -34,7 +34,8 @@ the `SKED` files). ParkEd remembers both, and the last park you opened, in
 | Input | Action |
 |---|---|
 | Left click | Select a piece, or place the palette's piece |
-| Right or middle drag | Orbit the camera |
+| Right drag | Orbit the camera |
+| Middle drag or Shift + right drag | Pan the camera |
 | Mouse wheel | Zoom |
 | Arrow keys | Move the selected piece, relative to the view |
 | E / Page Up, Q / Page Down | Raise or lower the selected piece a layer |

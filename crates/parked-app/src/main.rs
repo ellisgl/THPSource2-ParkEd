@@ -1245,11 +1245,22 @@ fn orbit_transform(c: &OrbitCamera) -> Transform {
     Transform::from_translation(eye).looking_at(c.focus, Vec3::Y)
 }
 
+/// How far the orbit's focus slides, along the ground, for a mouse drag of
+/// `delta` pixels with the camera at `yaw` and `distance`: the park follows the
+/// pointer (drag right and it moves right, drag down and it comes closer).
+fn pan_offset(delta: Vec2, yaw: f32, distance: f32) -> Vec3 {
+    let scale = distance * 0.0015;
+    let right = Vec3::new(yaw.cos(), 0.0, -yaw.sin());
+    let forward = Vec3::new(-yaw.sin(), 0.0, -yaw.cos());
+    (forward * delta.y - right * delta.x) * scale
+}
+
 // --- Systems -----------------------------------------------------------------
 
 fn orbit_camera(
     focus: Res<UiFocus>,
     buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
     mut motion: MessageReader<MouseMotion>,
     mut wheel: MessageReader<MouseWheel>,
     mut q: Query<(&mut OrbitCamera, &mut Transform)>,
@@ -1264,10 +1275,19 @@ fn orbit_camera(
         return;
     }
     let mut changed = false;
-    if buttons.pressed(MouseButton::Right) || buttons.pressed(MouseButton::Middle) {
+    let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    let right = buttons.pressed(MouseButton::Right);
+    // Middle-drag or Shift+right-drag slides the view; right-drag orbits.
+    let panning = buttons.pressed(MouseButton::Middle) || (right && shift);
+    if panning || right {
         for ev in motion.read() {
-            orbit.yaw -= ev.delta.x * 0.005;
-            orbit.pitch = (orbit.pitch + ev.delta.y * 0.005).clamp(-1.4, 1.4);
+            if panning {
+                let offset = pan_offset(ev.delta, orbit.yaw, orbit.distance);
+                orbit.focus += offset;
+            } else {
+                orbit.yaw -= ev.delta.x * 0.005;
+                orbit.pitch = (orbit.pitch + ev.delta.y * 0.005).clamp(-1.4, 1.4);
+            }
             changed = true;
         }
     } else {
@@ -2077,7 +2097,7 @@ fn info_panel(
             }
             ui.separator();
             ui.label(
-                "Left-click: select\nRight-drag: orbit\nScroll: zoom\n\
+                "Left-click: select\nRight-drag: orbit\nMiddle-drag or Shift+right-drag: pan\nScroll: zoom\n\
                  R / Shift+R: rotate\nArrows: move (relative to view)\nQ/E (or PgUp/PgDn): layer\nDelete or X: remove\n\
                  Ctrl+Z / Ctrl+Y: undo / redo\nEsc: stop placing / cancel gap / deselect",
             );
@@ -2736,6 +2756,19 @@ mod tests {
         assert_eq!(with_prk_extension("a/mine3".into()), PathBuf::from("a/mine3.PRK"));
         assert_eq!(with_prk_extension("a/mine.prk".into()), PathBuf::from("a/mine.prk"));
         assert_eq!(with_prk_extension("a/my.park".into()), PathBuf::from("a/my.park.PRK"));
+    }
+
+    #[test]
+    fn panning_moves_the_park_with_the_pointer() {
+        use super::pan_offset;
+        // yaw 0: screen right is world +X, so dragging right moves the focus to -X.
+        let o = pan_offset(Vec2::new(10.0, 0.0), 0.0, 100.0);
+        assert!(o.x < 0.0 && o.y == 0.0 && o.z.abs() < 1e-6);
+        // Dragging down pulls the park closer: the focus moves away from the camera (-Z).
+        let o = pan_offset(Vec2::new(0.0, 10.0), 0.0, 100.0);
+        assert!(o.z < 0.0 && o.x.abs() < 1e-6);
+        // Further away, the same drag covers more ground.
+        assert!(pan_offset(Vec2::new(10.0, 0.0), 0.0, 200.0).length() > pan_offset(Vec2::new(10.0, 0.0), 0.0, 100.0).length());
     }
 
     #[test]
