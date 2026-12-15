@@ -27,6 +27,9 @@ the `SKED` files). ParkEd remembers both, and the last park you opened, in
 - **Gaps:** see a park's gaps drawn in the scene, edit a gap's name, type,
   points and reach, make new gaps by clicking the two pieces they join, and
   delete them.
+- **Custom pieces:** make new pieces in Blender and add them to a
+  THPSource2 mod (Pieces → Custom Pieces). See
+  [docs/CUSTOM_PIECES.md](docs/CUSTOM_PIECES.md).
 - **View:** the park drawn with the game's own textures, or flat-shaded.
 
 ## Controls
@@ -72,9 +75,12 @@ platforms, and publishes them with a `SHA256SUMS` file.
 
 - `crates/parked-prk`: the `.prk` file format and layout math (engine-agnostic).
 - `crates/parked-data`: reads piece and gap tables from `THawk2.exe`, and
-  piece meshes and textures from `SKED<n>.PSX`.
+  piece meshes and textures from `SKED<n>.PSX`. Writes new pieces into
+  them, and a mod's `CustomPieces.ini`.
 - `crates/parked-core`: the editor model: piece kinds, placement and how a
   park is built from its pieces. Engine-agnostic.
+- `crates/parked-import`: turns glTF models (`.glb`) into new pieces, and
+  builds a THPSource2 mod from them.
 - `crates/parked-app`: the Bevy + egui editor.
 - `crates/parked-cli`: a placeholder for a headless validate and convert tool
   (not written yet).

@@ -15,6 +15,7 @@ path = "src/main.rs"
 parked-prk = { workspace = true }
 parked-data = { workspace = true }
 parked-core = { workspace = true }
+parked-import = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 bevy = { workspace = true }
