@@ -4223,7 +4223,7 @@ dependencies = [
 
 [[package]]
 name = "parked-app"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "bevy",
@@ -4237,7 +4237,7 @@ dependencies = [
 
 [[package]]
 name = "parked-cli"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "tracing",
@@ -4246,7 +4246,7 @@ dependencies = [
 
 [[package]]
 name = "parked-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "parked-data",
  "parked-prk",
@@ -4255,7 +4255,7 @@ dependencies = [
 
 [[package]]
 name = "parked-data"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "parked-prk",
  "thiserror 2.0.21",
@@ -4274,7 +4274,7 @@ dependencies = [
 
 [[package]]
 name = "parked-prk"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "thiserror 2.0.21",
 ]
