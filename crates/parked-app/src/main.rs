@@ -2,6 +2,8 @@
 // A Windows release build is a GUI program: no console window beside the editor.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod pieces_window;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -51,6 +53,9 @@ struct Cli {
     exe: Option<PathBuf>,
     #[arg(long)]
     data_dir: Option<PathBuf>,
+    /// A THPSource2 mod folder whose custom pieces to use.
+    #[arg(long = "mod")]
+    mod_dir: Option<PathBuf>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -61,6 +66,7 @@ fn main() -> anyhow::Result<()> {
         prk: cli.prk.or(saved.prk),
         exe: cli.exe.or(saved.exe),
         data_dir: cli.data_dir.or(saved.data_dir),
+        mod_dir: cli.mod_dir.or(saved.mod_dir),
     };
 
     App::new()
@@ -76,6 +82,7 @@ fn main() -> anyhow::Result<()> {
         .init_resource::<GapView>()
         .init_resource::<UnsavedPrompt>()
         .init_resource::<Thumbnails>()
+        .init_resource::<pieces_window::PiecesWindow>()
         .init_gizmo_group::<GapGizmos>()
         .init_gizmo_group::<SelectedGapGizmos>()
         // The window's close button asks first when there are unsaved changes
@@ -102,7 +109,7 @@ fn main() -> anyhow::Result<()> {
                 build_thumbnails.after(handle_reload),
             ),
         )
-        .add_systems(EguiPrimaryContextPass, (menu_bar, info_panel, palette_panel).chain())
+        .add_systems(EguiPrimaryContextPass, (menu_bar, pieces_window::pieces_window, info_panel, palette_panel).chain())
         // Text fields take plain keys, not an input method (see no_ime).
         .add_systems(
             PostUpdate,
@@ -121,6 +128,8 @@ struct Paths {
     prk: Option<PathBuf>,
     exe: Option<PathBuf>,
     data_dir: Option<PathBuf>,
+    /// The THPSource2 mod whose custom pieces the editor uses.
+    mod_dir: Option<PathBuf>,
 }
 
 impl Paths {
@@ -148,6 +157,7 @@ impl Paths {
                 "prk" => out.prk = value,
                 "exe" => out.exe = value,
                 "data_dir" => out.data_dir = value,
+                "mod" => out.mod_dir = value,
                 _ => (),
             }
         }
@@ -160,7 +170,7 @@ impl Paths {
             std::fs::create_dir_all(dir)?;
         }
         let mut text = String::new();
-        for (key, value) in [("prk", &self.prk), ("exe", &self.exe), ("data_dir", &self.data_dir)] {
+        for (key, value) in [("prk", &self.prk), ("exe", &self.exe), ("data_dir", &self.data_dir), ("mod", &self.mod_dir)] {
             if let Some(p) = value {
                 text.push_str(&format!("{key}={}\n", p.display()));
             }
@@ -186,6 +196,8 @@ enum ReloadRequest {
     FromEditor,
     /// Start an empty, unsaved park.
     New { theme: u32, version: u32 },
+    /// Read the pieces again (the custom pieces changed), keeping the park.
+    Pieces,
 }
 
 /// The full editable park model, derived from a loaded `.prk`.
@@ -209,6 +221,12 @@ struct Editor {
     last_report: Option<BuildReport>,
     /// Pieces the user can place in this theme: `(piece_id, name)`.
     palette: Vec<(u8, String)>,
+    /// The ids of the mod's custom pieces.
+    custom_ids: Vec<u8>,
+    /// Why the mod's pieces aren't used, if they aren't.
+    mod_note: Option<String>,
+    /// Said after the next build's line in the status bar, once.
+    notice: Option<String>,
     /// Snapshots of `pieces` before each edit.
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
@@ -662,23 +680,59 @@ fn new_editor(theme: u32, version: u32, paths: &Paths) -> anyhow::Result<Editor>
     editor_for_park(park, None, paths)
 }
 
-/// Load the piece tables, models and textures `park` needs and wrap it all
-/// in an [`Editor`].
-fn editor_for_park(mut park: Park, source: Option<PathBuf>, paths: &Paths) -> anyhow::Result<Editor> {
-    // Older parks keep their gap records in another layout; edit the current one.
-    park.upgrade();
-    let exe_path = paths.exe.as_ref().context("no THawk2.exe chosen (File \u{2192} Set THawk2.exe)")?;
-    let tables = PieceTables::from_exe(exe_path).context("loading piece tables")?;
-    let gap_tables = GapTables::from_exe(exe_path).ok();
+/// What ParkEd knows of a theme's pieces: the tables (with the mod's custom
+/// pieces), the models and the textures.
+struct ThemeData {
+    tables: PieceTables,
+    shapes: HashMap<u8, PieceShape>,
+    library: PsxLibrary,
+    textures: Option<TextureLibrary>,
+    texture_note: Option<String>,
+    custom_ids: Vec<u8>,
+    mod_note: Option<String>,
+}
 
+/// Read theme `theme`'s pieces: the game's own from THawk2.exe and the data
+/// folder, with the custom pieces of the mod, if one is chosen and has any
+/// (its piece libraries in place of the game's).
+fn load_theme(theme: u32, paths: &Paths) -> anyhow::Result<ThemeData> {
+    use parked_import::project::{find_file, read_built};
+    let exe_path = paths.exe.as_ref().context("no THawk2.exe chosen (File \u{2192} Set THawk2.exe)")?;
+    let retail = PieceTables::from_exe(exe_path).context("loading piece tables")?;
     let data_dir = paths
         .effective_data_dir()
         .context("no data folder chosen (File \u{2192} Set Data Folder)")?;
-    let library_path = data_dir.join(format!("SKED{}.PSX", park.theme + 1));
+
+    let (mut tables, mut custom_ids, mut mod_note, mut mod_data) = (None, Vec::new(), None, None);
+    if let Some(mod_dir) = &paths.mod_dir {
+        match read_built(mod_dir) {
+            Ok(Some(table)) => {
+                let errors = table.validate(&retail);
+                if errors.is_empty() {
+                    tables = Some(table.apply(&retail));
+                    custom_ids = table.pieces.iter().map(|p| p.id).collect();
+                    mod_data = Some(mod_dir.join("Data"));
+                } else {
+                    mod_note = Some(format!("the mod's pieces are left out: {}", errors.join("; ")));
+                }
+            }
+            Ok(None) => (),
+            Err(e) => mod_note = Some(format!("the mod's pieces are left out: {e}")),
+        }
+    }
+    let tables = tables.unwrap_or(retail);
+    // The mod's file when it has one, else the game's.
+    let file = |name: String| {
+        mod_data
+            .as_deref()
+            .and_then(|dir| find_file(dir, &name))
+            .unwrap_or_else(|| data_dir.join(name))
+    };
+
+    let library_path = file(format!("SKED{}.PSX", theme + 1));
     let library = PsxLibrary::from_path(&library_path)
         .with_context(|| format!("reading {}", library_path.display()))?;
-
-    let texlib_path = data_dir.join(format!("SKED{}_L.PSX", park.theme + 1));
+    let texlib_path = file(format!("SKED{}_L.PSX", theme + 1));
     let (textures, texture_note) = match TextureLibrary::from_path(&texlib_path) {
         Ok(t) => (Some(t), None),
         Err(e) => (None, Some(format!("no textures ({}: {e})", texlib_path.display()))),
@@ -689,11 +743,27 @@ fn editor_for_park(mut park: Park, source: Option<PathBuf>, paths: &Paths) -> an
         if piece_id > u8::MAX as usize {
             break;
         }
-        let kind = tables.kind(piece_id as u8, park.theme);
+        let kind = tables.kind(piece_id as u8, theme);
         shapes.insert(piece_id as u8, PieceShape::from_bbox(model.bbox, kind));
     }
+    custom_ids.retain(|id| shapes.contains_key(id));
+    Ok(ThemeData { tables, shapes, library, textures, texture_note, custom_ids, mod_note })
+}
 
-    let pieces = extract_pieces_from_park(&park, &tables)?;
+/// Load the piece tables, models and textures `park` needs and wrap it all
+/// in an [`Editor`].
+fn editor_for_park(mut park: Park, source: Option<PathBuf>, paths: &Paths) -> anyhow::Result<Editor> {
+    // Older parks keep their gap records in another layout; edit the current one.
+    park.upgrade();
+    let exe_path = paths.exe.as_ref().context("no THawk2.exe chosen (File \u{2192} Set THawk2.exe)")?;
+    let gap_tables = GapTables::from_exe(exe_path).ok();
+    let ThemeData { tables, shapes, library, textures, texture_note, custom_ids, mod_note } =
+        load_theme(park.theme, paths)?;
+
+    let pieces = extract_pieces_from_park(&park, &tables).map_err(|e| {
+        let hint = if paths.mod_dir.is_none() { " (does it use a mod's custom pieces? Pieces \u{2192} Custom Pieces)" } else { "" };
+        anyhow::anyhow!("{e:#}{hint}")
+    })?;
     let palette = build_palette(&park, &tables, &shapes);
 
     Ok(Editor {
@@ -709,11 +779,57 @@ fn editor_for_park(mut park: Park, source: Option<PathBuf>, paths: &Paths) -> an
         source,
         last_report: None,
         palette,
+        notice: mod_note.clone(),
+        custom_ids,
+        mod_note,
         undo: Vec::new(),
         redo: Vec::new(),
         needs_frame: true,
         version: 0,
     })
+}
+
+/// Read the theme's pieces again, as after the custom pieces change, keeping
+/// the park. A piece keeps its place in the piece list (what a `.prk` keeps)
+/// while its id may change. Returns how many placed pieces are gone with the
+/// custom piece they were.
+fn reload_pieces(editor: &mut Editor, paths: &Paths) -> anyhow::Result<usize> {
+    let theme = editor.base.theme;
+    let data = load_theme(theme, paths)?;
+    let old = &editor.tables;
+    let remap = |pieces: &mut Vec<ParkPiece>| -> usize {
+        let before = pieces.len();
+        pieces.retain_mut(|p| {
+            let id = old
+                .list_position(p.piece_id as u16, theme)
+                .and_then(|position| data.tables.translate(position, theme));
+            match id {
+                Ok(id) if id != parked_data::pieces::EMPTY && data.shapes.contains_key(&(id as u8)) => {
+                    p.piece_id = id as u8;
+                    true
+                }
+                _ => false,
+            }
+        });
+        before - pieces.len()
+    };
+    let dropped = remap(&mut editor.pieces);
+    for snap in editor.undo.iter_mut().chain(editor.redo.iter_mut()) {
+        remap(&mut snap.pieces);
+    }
+    if dropped > 0 {
+        editor.dirty = true;
+    }
+    editor.palette = build_palette(&editor.base, &data.tables, &data.shapes);
+    editor.tables = data.tables;
+    editor.shapes = data.shapes;
+    editor.library = data.library;
+    editor.textures = data.textures;
+    editor.texture_note = data.texture_note;
+    editor.custom_ids = data.custom_ids;
+    editor.mod_note = data.mod_note;
+    editor.version += 1;
+    Ok(dropped)
 }
 
 /// Every piece of the park's theme that a `.prk` can store, minus the
@@ -827,6 +943,25 @@ fn handle_reload(
                 commands.remove_resource::<PieceMeshes>();
             }
         },
+        ReloadRequest::Pieces => {
+            let Some(ref mut editor) = editor else {
+                return;
+            };
+            match reload_pieces(editor, &paths) {
+                Ok(dropped) => {
+                    // New models: new meshes and thumbnails.
+                    commands.remove_resource::<PieceMeshes>();
+                    *reload = ReloadRequest::FromEditor;
+                    let gone = (dropped > 0)
+                        .then(|| format!("{dropped} placed piece(s) whose custom piece is gone were removed"));
+                    editor.notice = match (editor.mod_note.clone(), gone) {
+                        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+                        (a, b) => a.or(b),
+                    };
+                }
+                Err(e) => status.0 = format!("could not reload the pieces: {e:#}"),
+            }
+        }
         ReloadRequest::FromEditor => {
             let Some(ref mut editor) = editor else {
                 return;
@@ -869,6 +1004,9 @@ fn handle_reload(
                 placements.len(),
                 build_errors.len(),
             );
+            if let Some(notice) = editor.notice.take() {
+                status.0.push_str(&format!(" \u{2014} {notice}"));
+            }
 
             let render = match piece_meshes.as_deref() {
                 Some(r) => r.clone(),
@@ -1716,6 +1854,7 @@ fn menu_bar(
     mut gap_view: ResMut<GapView>,
     mut prompt: ResMut<UnsavedPrompt>,
     mut exit: MessageWriter<AppExit>,
+    mut pieces: ResMut<pieces_window::PiecesWindow>,
 ) {
     let Ok(ctx) = contexts.ctx_mut() else { return };
     if let Some((theme, version)) = new_park_window(ctx, &mut new_park, &paths) {
@@ -1777,6 +1916,12 @@ fn menu_bar(
                     if let Some(ref mut editor) = editor {
                         save_park(editor, &mut paths, &mut status, save_as);
                     }
+                    ui.close();
+                }
+            });
+            ui.menu_button("Pieces", |ui| {
+                if ui.button("Custom Pieces...").clicked() {
+                    pieces.open = true;
                     ui.close();
                 }
             });
@@ -2167,9 +2312,16 @@ fn palette_panel(
             });
             let needle = brush.filter.to_lowercase();
             egui::ScrollArea::vertical().show(ui, |ui| {
-                for (id, name) in &editor.palette {
+                // The mod's custom pieces first, then the game's.
+                let custom = |id: &u8| editor.custom_ids.contains(id);
+                let mut heading = None;
+                for (id, name) in editor.palette.iter().filter(|(id, _)| custom(id)).chain(editor.palette.iter().filter(|(id, _)| !custom(id))) {
                     if !needle.is_empty() && !name.to_lowercase().contains(&needle) {
                         continue;
+                    }
+                    if !editor.custom_ids.is_empty() && heading != Some(custom(id)) {
+                        heading = Some(custom(id));
+                        ui.strong(if custom(id) { "Custom pieces" } else { "Game pieces" });
                     }
                     let armed = brush.piece == Some(*id);
                     let text = format!("{name}  (0x{id:02x})");

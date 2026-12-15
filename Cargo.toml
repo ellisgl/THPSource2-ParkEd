@@ -20,6 +20,7 @@ repository = "https://github.com/ellisgl/THPSource2-ParkEd"
 parked-prk = { path = "crates/parked-prk" }
 parked-data = { path = "crates/parked-data" }
 parked-core = { path = "crates/parked-core" }
+parked-import = { path = "crates/parked-import" }
 
 anyhow = "1"
 thiserror = "2"

@@ -27,6 +27,8 @@
 //!
 //! Faces are triangles: Blender's quads and polygons arrive split.
 
+pub mod project;
+
 use std::collections::HashMap;
 use std::path::Path;
 
