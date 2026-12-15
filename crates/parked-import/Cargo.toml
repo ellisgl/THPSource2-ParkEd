@@ -1,0 +1,17 @@
+[package]
+name = "parked-import"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Turns glTF models (Blender's .glb) into new THPS2 park pieces"
+
+[dependencies]
+parked-data = { workspace = true }
+thiserror = { workspace = true }
+gltf = "1.4"
+
+[dev-dependencies]
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png"] }
