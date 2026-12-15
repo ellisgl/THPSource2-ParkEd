@@ -4223,7 +4223,7 @@ dependencies = [
 
 [[package]]
 name = "parked-app"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "bevy",
@@ -4231,13 +4231,14 @@ dependencies = [
  "clap",
  "parked-core",
  "parked-data",
+ "parked-import",
  "parked-prk",
  "rfd",
 ]
 
 [[package]]
 name = "parked-cli"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "tracing",
@@ -4246,7 +4247,7 @@ dependencies = [
 
 [[package]]
 name = "parked-core"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "parked-data",
  "parked-prk",
@@ -4255,7 +4256,7 @@ dependencies = [
 
 [[package]]
 name = "parked-data"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "parked-prk",
  "thiserror 2.0.21",
@@ -4263,7 +4264,7 @@ dependencies = [
 
 [[package]]
 name = "parked-import"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "base64 0.22.1",
  "gltf",
@@ -4274,7 +4275,7 @@ dependencies = [
 
 [[package]]
 name = "parked-prk"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "thiserror 2.0.21",
 ]
